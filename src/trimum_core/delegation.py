@@ -21,11 +21,13 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field, fields
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field, fields, replace
 from typing import Any, Optional
 
 from . import capability, identity
+from .runtime_adapter import delegation_result_contract, prepare_delegation
+from .runtime_contract import RuntimeResultContract
 
 # ---- 状态常量（名字与取值逐字一致）----
 STATUS_COMPLETED = "completed"
@@ -115,6 +117,12 @@ class ChildReport:
     pid: Optional[int] = None
     log_path: str = ""
     usage_reported: Optional[bool] = None
+    sandbox: str = ""
+    seccomp: str = ""
+    limits_state: str = ""
+    unit: Optional[str] = None
+    resource_degraded: bool = False
+    resource_detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -133,6 +141,7 @@ class DelegationResult:
     usage_reported: bool = False
     events: tuple[str, ...] = ()
     audit: dict = field(default_factory=dict)
+    runtime: Optional[RuntimeResultContract] = None
 
 
 def _intersect_risk(parent_risk: str, request_risk: str) -> str:
@@ -318,18 +327,35 @@ def default_spawn(
         launch = run.launch
         log_path = str((launch.log_path if launch is not None else None) or "")
         pid = launch.pid if launch is not None else None
+        sandbox = str(getattr(launch, "sandbox", "") or "")
+        seccomp = str(getattr(launch, "seccomp", "") or "")
+        limits_state = str(getattr(run, "limits_state", "") or "")
+        unit = getattr(run, "unit", None)
+        resource_degraded = bool(limits_state and limits_state != "systemd")
+        resource_detail = f"limits_state={limits_state or 'unknown'}"
+        if unit:
+            resource_detail += f"; unit={unit}"
+        evidence = {
+            "sandbox": sandbox,
+            "seccomp": seccomp,
+            "limits_state": limits_state,
+            "unit": unit,
+            "resource_degraded": resource_degraded,
+            "resource_detail": resource_detail,
+        }
         if run.error:
-            return ChildReport(status=STATUS_FAILED, error=run.error, log_path=log_path)
+            return ChildReport(status=STATUS_FAILED, error=run.error, log_path=log_path, **evidence)
         if launch is not None and launch.error:
-            return ChildReport(status=STATUS_FAILED, error=str(launch.error), log_path=log_path)
+            return ChildReport(status=STATUS_FAILED, error=str(launch.error), log_path=log_path, **evidence)
         if pid is None:
-            return ChildReport(status=STATUS_FAILED, error="agent script not installed", log_path=log_path)
+            return ChildReport(status=STATUS_FAILED, error="agent script not installed", log_path=log_path, **evidence)
         if run.timed_out:
             return ChildReport(
                 status=STATUS_FAILED,
                 error=f"agent timed out after {timeout}s",
                 steps_used=run.steps_used, tokens_used=run.tokens_used,
                 usage_reported=run.usage_reported, pid=pid, log_path=log_path,
+                **evidence,
             )
         return ChildReport(
             status=STATUS_COMPLETED,
@@ -339,6 +365,7 @@ def default_spawn(
             usage_reported=run.usage_reported,
             pid=pid,
             log_path=log_path,
+            **evidence,
         )
 
     return _spawn
@@ -395,6 +422,10 @@ async def delegate(
     parent_budget: Optional[Budget] = None,
     task_id: str = "",
     parent_session: str = "",
+    request_id: str = "",
+    source: str = "",
+    resource_config: Optional[Mapping[str, Any]] = None,
+    default_enforcement: Optional[str] = None,
 ) -> DelegationResult:
     """编排一次完整派单：计划 → (被拒直接返回) → 发 task.assigned → spawn → 分类 → 终态事件。
 
@@ -415,9 +446,37 @@ async def delegate(
         task_id=task_id,
     )
 
+    admission = prepare_delegation(
+        plan,
+        resource_config=resource_config,
+        request_id=request_id,
+        source=source,
+        default_enforcement=default_enforcement,
+    )
+
+    def _attach_runtime(
+        result: DelegationResult,
+        *,
+        launch: Any = None,
+        verified: Optional[bool] = None,
+        degraded: bool = False,
+        detail: str = "",
+    ) -> DelegationResult:
+        return replace(
+            result,
+            runtime=delegation_result_contract(
+                admission,
+                result,
+                launch=launch,
+                verified=verified,
+                degraded=degraded,
+                detail=detail,
+            ),
+        )
+
     # 被拒：不 spawn、不发任何事件（红线）
     if plan.status != PLAN_READY:
-        return DelegationResult(
+        result = DelegationResult(
             task_id=plan.task_id,
             agent_id=plan.agent_id,
             agent_type=plan.agent_type,
@@ -437,6 +496,32 @@ async def delegate(
                 parent_session=session,
             ),
         )
+        return _attach_runtime(result)
+
+    # hard 预检（fail-closed）：hard 下拿不到 verified=True 的读回证据时拒绝启动。
+    # 不 spawn、不发任何事件；不许把 hard 伪装成已满足。
+    if admission.resource.requires_refusal:
+        result = DelegationResult(
+            task_id=plan.task_id,
+            agent_id=plan.agent_id,
+            agent_type=plan.agent_type,
+            status=STATUS_REJECTED,
+            reason="resource limits cannot be verified",
+            events=(),
+            audit=_make_audit(
+                plan,
+                status=STATUS_REJECTED,
+                reason="resource limits cannot be verified",
+                error="",
+                steps_used=None,
+                tokens_used=None,
+                usage_reported=False,
+                pid=None,
+                log_path="",
+                parent_session=session,
+            ),
+        )
+        return _attach_runtime(result)
 
     events: list[str] = []
     try:
@@ -518,7 +603,7 @@ async def delegate(
                 )
                 events.append(f"task.{EVENT_FAILED}")
 
-        return DelegationResult(
+        result = DelegationResult(
             task_id=plan.task_id,
             agent_id=plan.agent_id,
             agent_type=plan.agent_type,
@@ -543,6 +628,13 @@ async def delegate(
                 parent_session=session,
             ),
         )
+        return _attach_runtime(
+            result,
+            launch=report,
+            verified=None,
+            degraded=report.resource_degraded,
+            detail=report.resource_detail,
+        )
     except Exception as exc:  # noqa: BLE001 —— 除 ValueError 外兜底成 crashed
         # 这里兜底 spawn 抛异常 / 事件发送失败等一切运行时异常：子崩溃不影响父
         status = STATUS_CRASHED
@@ -563,7 +655,7 @@ async def delegate(
                 events.append(f"task.{EVENT_FAILED}")
             except Exception:  # noqa: BLE001 —— 事件发送失败也不许影响父
                 pass
-        return DelegationResult(
+        result = DelegationResult(
             task_id=plan.task_id,
             agent_id=plan.agent_id,
             agent_type=plan.agent_type,
@@ -584,6 +676,7 @@ async def delegate(
                 parent_session=session,
             ),
         )
+        return _attach_runtime(result, verified=None, degraded=False, detail=error)
 
 
 __all__ = [

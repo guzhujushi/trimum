@@ -591,3 +591,267 @@ class TestDefaultSpawnWiring:
         report = await spawn(plan)
         assert report.status == delegation.STATUS_FAILED
         assert "timed out" in report.error
+
+# ---------- R1-10b 第三片：delegation 侧 runtime 请求/结果契约接线 ----------
+# 只追加，不动上面既有 38 个用例；新增依赖在各用例函数内部 import。
+
+
+class TestRuntimeContractWiring:
+    @pytest.mark.asyncio
+    async def test_t1_completed_full_runtime(self):
+        from trimum_core import runtime_adapter, runtime_contract
+
+        parent = parent_caps(["*"])
+        plan = delegation.plan_delegation(parent, task("x"), task_id="t1")
+        expected = runtime_adapter.prepare_delegation(
+            plan,
+            resource_config=None,
+            request_id="req-1",
+            source="custom.source",
+            default_enforcement="soft",
+        )
+
+        async def fake_spawn(p):
+            return delegation.ChildReport()
+
+        result = await delegation.delegate(
+            parent,
+            task("x"),
+            spawn=fake_spawn,
+            bus=None,
+            task_id="t1",
+            request_id="req-1",
+            source="custom.source",
+            default_enforcement="soft",
+        )
+        assert result.status == delegation.STATUS_COMPLETED
+        rt = result.runtime
+        assert rt is not None
+        assert rt.entry is runtime_contract.RuntimeEntry.DELEGATION_RUN_AGENT
+        assert rt.request_id == "req-1"
+        assert rt.status is runtime_contract.RuntimeStatus.SUCCEEDED
+        assert rt.policy.outcome is runtime_contract.PolicyOutcome.ALLOW
+        assert rt.policy.reason == "delegation admitted"
+        assert rt.policy.source == "custom.source"
+        assert rt.sandbox.sandbox == ""
+        assert rt.sandbox.seccomp == ""
+        assert rt.resource.enforcement == "soft"
+        assert rt.resource.verified is None
+        assert rt.resource.degraded is False
+        assert rt.resource.requested == expected.resource.requested
+        assert rt.failure_class is runtime_contract.RuntimeFailureClass.NONE
+        assert rt.failure_stage is runtime_contract.RuntimeFailureStage.NONE
+        assert rt.payload["status"] == "completed"
+        assert rt.payload["task_id"] == "t1"
+
+    @pytest.mark.asyncio
+    async def test_t2_default_request_id_and_source(self):
+        from trimum_core import runtime_contract
+
+        async def fake_spawn(p):
+            return delegation.ChildReport()
+
+        # 缺省 request_id / source：走 plan.task_id 与 delegation.delegate
+        result = await delegation.delegate(
+            parent_caps(["*"]), task("x"), spawn=fake_spawn, bus=None, task_id="t2"
+        )
+        assert result.status == delegation.STATUS_COMPLETED
+        rt = result.runtime
+        assert rt is not None
+        assert rt.request_id == "t2"
+        assert rt.policy.source == "delegation.delegate"
+        assert rt.entry is runtime_contract.RuntimeEntry.DELEGATION_RUN_AGENT
+
+    @pytest.mark.asyncio
+    async def test_t3_rejected_runtime_denied(self):
+        from trimum_core import runtime_contract
+
+        bus = EventBus()
+        calls = []
+
+        async def fake_spawn(p):
+            calls.append(p)
+            return delegation.ChildReport()
+
+        result = await delegation.delegate(
+            parent_caps(["file.*"]),
+            task("x", capabilities={"tools": ["shell"]}),
+            spawn=fake_spawn,
+            bus=bus,
+        )
+        assert calls == []
+        assert result.status == delegation.STATUS_REJECTED
+        assert result.events == ()
+        rt = result.runtime
+        assert rt is not None
+        assert rt.status is runtime_contract.RuntimeStatus.DENIED
+        assert rt.policy.outcome is runtime_contract.PolicyOutcome.DENY
+        assert rt.policy.reason == "tool_not_permitted:shell"
+        assert rt.failure_class is runtime_contract.RuntimeFailureClass.NONE
+        assert rt.failure_stage is runtime_contract.RuntimeFailureStage.NONE
+
+    @pytest.mark.asyncio
+    async def test_t4_spawn_exception_runtime_failed(self):
+        from trimum_core import runtime_contract
+
+        async def fake_spawn(p):
+            raise RuntimeError("boom")
+
+        result = await delegation.delegate(
+            parent_caps(["*"]), task("x"), spawn=fake_spawn, bus=None,
+            default_enforcement="soft",
+        )
+        assert result.status == delegation.STATUS_CRASHED
+        assert "boom" in result.error
+        rt = result.runtime
+        assert rt is not None
+        assert rt.status is runtime_contract.RuntimeStatus.FAILED
+        assert rt.failure_class is runtime_contract.RuntimeFailureClass.EXECUTION
+        assert rt.failure_stage is runtime_contract.RuntimeFailureStage.EXECUTION
+        assert rt.resource.verified is None
+        assert rt.error == "boom"
+
+    @pytest.mark.asyncio
+    async def test_t5_budget_exhausted_runtime_resource(self):
+        from trimum_core import runtime_contract
+
+        async def fake_spawn(p):
+            return delegation.ChildReport(
+                status="completed", steps_used=p.budget.steps + 1
+            )
+
+        result = await delegation.delegate(
+            parent_caps(["*"]), task("x"), spawn=fake_spawn, bus=None,
+            default_enforcement="soft",
+        )
+        assert result.status == delegation.STATUS_BUDGET_EXHAUSTED
+        rt = result.runtime
+        assert rt is not None
+        assert rt.status is runtime_contract.RuntimeStatus.FAILED
+        assert rt.failure_class is runtime_contract.RuntimeFailureClass.EXECUTION
+        assert rt.failure_stage is runtime_contract.RuntimeFailureStage.RESOURCE
+        assert rt.resource.verified is None
+        assert rt.error == "budget exhausted: steps 21/20"
+
+    @pytest.mark.asyncio
+    async def test_t6_hard_unverified_refused(self):
+        from trimum_core import runtime_contract
+
+        bus = EventBus()
+        calls = []
+
+        async def fake_spawn(p):
+            calls.append(p)
+            return delegation.ChildReport()
+
+        # hard 下拿不到 verified=True 读回证据 ⇒ fail-closed 拒绝
+        result = await delegation.delegate(
+            parent_caps(["*"]), task("x"), spawn=fake_spawn, bus=bus,
+            default_enforcement="hard",
+        )
+        assert calls == []
+        assert result.status == delegation.STATUS_REJECTED
+        assert result.events == ()
+        assert result.reason == "resource limits cannot be verified"
+        rt = result.runtime
+        assert rt is not None
+        assert rt.status is runtime_contract.RuntimeStatus.DENIED
+        assert rt.policy.outcome is runtime_contract.PolicyOutcome.DENY
+        assert rt.policy.reason == "resource limits cannot be verified"
+        assert rt.resource.enforcement == "hard"
+        assert rt.resource.verified is None
+        assert rt.resource.requires_refusal is True
+        assert rt.failure_class is runtime_contract.RuntimeFailureClass.NONE
+        assert rt.failure_stage is runtime_contract.RuntimeFailureStage.NONE
+
+    @pytest.mark.asyncio
+    async def test_t7_soft_off_degraded(self, monkeypatch):
+        import trimum_core.agent_launcher as agent_launcher
+        from trimum_core import runtime_contract
+
+        async def fake_run_agent(*args, **kwargs):
+            return agent_launcher.AgentRun(
+                launch=agent_launcher.LaunchResult(pid=9, sandbox="off"),
+                limits_state="off",
+            )
+
+        monkeypatch.setattr(agent_launcher, "run_agent", fake_run_agent)
+        result = await delegation.delegate(
+            parent_caps(["*"]), task("x"),
+            spawn=delegation.default_spawn(), bus=None,
+            default_enforcement="soft",
+        )
+        assert result.status == delegation.STATUS_COMPLETED
+        rt = result.runtime
+        assert rt is not None
+        assert rt.status is runtime_contract.RuntimeStatus.SUCCEEDED
+        assert rt.resource.enforcement == "soft"
+        assert rt.resource.degraded is True
+        assert rt.resource.verified is None
+        assert "off" in rt.resource.detail
+
+    @pytest.mark.asyncio
+    async def test_t8_default_spawn_evidence(self, monkeypatch):
+        import trimum_core.agent_launcher as agent_launcher
+
+        async def fake_run_agent(*args, **kwargs):
+            return agent_launcher.AgentRun(
+                launch=agent_launcher.LaunchResult(
+                    pid=7,
+                    sandbox="bwrap",
+                    seccomp="seccomp-enabled",
+                    log_path=Path("/tmp/t8.log"),
+                ),
+                limits_state="systemd",
+                unit="trm-agent-t8",
+                usage_reported=True,
+                steps_used=1,
+            )
+
+        monkeypatch.setattr(agent_launcher, "run_agent", fake_run_agent)
+        spawn = delegation.default_spawn()
+        plan = delegation.plan_delegation(parent_caps(["*"]), task("x"))
+        report = await spawn(plan)
+        assert report.sandbox == "bwrap"
+        assert report.seccomp == "seccomp-enabled"
+        assert report.limits_state == "systemd"
+        assert report.unit == "trm-agent-t8"
+        assert report.resource_degraded is False
+        assert report.resource_detail == "limits_state=systemd; unit=trm-agent-t8"
+
+        async def fake_run_agent_off(*args, **kwargs):
+            return agent_launcher.AgentRun(
+                launch=agent_launcher.LaunchResult(pid=7, sandbox="off"),
+                limits_state="off",
+            )
+
+        monkeypatch.setattr(agent_launcher, "run_agent", fake_run_agent_off)
+        report2 = await spawn(plan)
+        assert report2.sandbox == "off"
+        assert report2.seccomp == ""
+        assert report2.limits_state == "off"
+        assert report2.unit is None
+        assert report2.resource_degraded is True
+        assert report2.resource_detail == "limits_state=off"
+
+    def test_t9_backward_compat_defaults(self):
+        r = delegation.DelegationResult(
+            task_id="t9", agent_id="coder-t9", agent_type="coder", status="completed"
+        )
+        assert r.runtime is None
+        cr = delegation.ChildReport()
+        assert cr.sandbox == ""
+        assert cr.seccomp == ""
+        assert cr.limits_state == ""
+        assert cr.unit is None
+        assert cr.resource_degraded is False
+        assert cr.resource_detail == ""
+        # 旧 8 字段保持原名/默认值
+        assert cr.status == delegation.STATUS_COMPLETED
+        assert cr.output == ""
+        assert cr.error == ""
+        assert cr.steps_used is None
+        assert cr.tokens_used is None
+        assert cr.pid is None
+        assert cr.log_path == ""
+        assert cr.usage_reported is None
