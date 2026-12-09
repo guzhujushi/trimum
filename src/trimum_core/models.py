@@ -467,6 +467,8 @@ class ExecuteResponse(BaseModel):
     sandbox: str = ""
     # seccomp 档位的实际状态（S3；空 = 同上）
     seccomp: str = ""
+    # R1-10c：统一 Runtime 结果契约；旧调用方不读则为 None
+    runtime: Optional[RuntimeResultContract] = None
 
 
 class AgentStatus(str, Enum):

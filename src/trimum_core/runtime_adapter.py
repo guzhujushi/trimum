@@ -43,6 +43,10 @@ from .runtime_contract import (
 
 SPAWN_SOURCE = "agent_manager.spawn"
 DELEGATION_SOURCE = "delegation.delegate"
+ASK_SOURCE = "cli.ask"
+EXEC_SOURCE = "cli.exec"
+HTTP_EXECUTE_SOURCE = "http.execute"
+WORKFLOW_RUNTIME_SOURCE = "workflow.runtime"
 
 # delegation 状态常量在本层内联：适配层不得反向依赖 delegation（接线后会成环）。
 # 取值必须与 :mod:`trimum_core.delegation` 一致；tests/test_runtime_adapter.py
@@ -55,12 +59,19 @@ STATUS_REJECTED = "rejected"
 STATUS_BUDGET_EXHAUSTED = "budget_exhausted"
 
 __all__ = [
+    "ASK_SOURCE",
     "DELEGATION_SOURCE",
+    "EXEC_SOURCE",
+    "HTTP_EXECUTE_SOURCE",
     "SPAWN_SOURCE",
+    "WORKFLOW_RUNTIME_SOURCE",
     "AgentRuntimeAdmission",
     "delegation_result_contract",
+    "execution_result_contract",
+    "execute_with_runtime",
     "new_request_id",
     "prepare_delegation",
+    "prepare_execution",
     "prepare_spawn",
     "sandbox_state_from_launch",
     "spawn_result_contract",
@@ -376,3 +387,221 @@ def delegation_result_contract(
         error=str(getattr(result, "error", "") or ""),
         payload=payload,
     )
+
+
+# ---------------------------------------------------------------------------
+# R1-10c：执行入口（ask / exec / http.execute / workflow.runtime）统一契约
+# ---------------------------------------------------------------------------
+
+_EXEC_SOURCE_BY_ENTRY: dict[RuntimeEntry, str] = {
+    RuntimeEntry.ASK: ASK_SOURCE,
+    RuntimeEntry.EXEC: EXEC_SOURCE,
+    RuntimeEntry.HTTP_EXECUTE: HTTP_EXECUTE_SOURCE,
+    RuntimeEntry.WORKFLOW_RUNTIME: WORKFLOW_RUNTIME_SOURCE,
+}
+
+# 旧 ExecuteResponse.status → RuntimeStatus 的唯一映射（大小写不敏感）。
+_EXEC_STATUS_MAP: dict[str, RuntimeStatus] = {
+    "allowed": RuntimeStatus.SUCCEEDED,
+    "confirmed": RuntimeStatus.SUCCEEDED,
+    "success": RuntimeStatus.SUCCEEDED,
+    "ok": RuntimeStatus.SUCCEEDED,
+    "denied": RuntimeStatus.DENIED,
+    "approval_required": RuntimeStatus.DENIED,
+    "jit_required": RuntimeStatus.DENIED,
+    "error": RuntimeStatus.FAILED,
+    "failed": RuntimeStatus.FAILED,
+    "timeout": RuntimeStatus.FAILED,
+    "stopped": RuntimeStatus.CANCELLED,
+    "cancelled": RuntimeStatus.CANCELLED,
+}
+
+
+def prepare_execution(
+    request: Any,
+    *,
+    entry: RuntimeEntry | str,
+    request_id: str = "",
+    source: str = "",
+    source_type: str = "",
+    resource_config: Mapping[str, Any] | None = None,
+    default_enforcement: str | None = None,
+    run_id: str | None = None,
+    workflow_id: str | None = None,
+    tool_call_id: str | None = None,
+) -> AgentRuntimeAdmission:
+    """把 ``ExecuteRequest`` 归一化为执行入口的统一准入证据。
+
+    准入阶段 policy 固定为 UNKNOWN：真正的裁决证据只能来自 ToolGateway
+    返回的 ``ExecuteResponse``，由 :func:`execution_result_contract` 回填。
+    """
+    if not isinstance(entry, RuntimeEntry):
+        entry = RuntimeEntry(entry)
+    rid = request_id or new_request_id(entry.value.replace(".", "-"))
+    src = source or _EXEC_SOURCE_BY_ENTRY.get(entry, entry.value)
+    if not source_type:
+        raw_source_type = getattr(request, "source_type", "")
+        source_type = str(getattr(raw_source_type, "value", raw_source_type) or "unknown")
+    tool = getattr(request, "tool", "")
+    args = list(getattr(request, "args", None) or [])
+    contract = RuntimeRequestContract(
+        entry=entry,
+        request_id=rid,
+        source=src,
+        source_type=str(source_type),
+        argv=tuple(args),
+        cwd=getattr(request, "cwd", None),
+        environment=dict(getattr(request, "env", None) or {}),
+        agent_id=getattr(request, "agent_id", None),
+        run_id=run_id,
+        workflow_id=workflow_id,
+        tool_call_id=tool_call_id,
+        payload={
+            "tool": str(getattr(tool, "value", tool) or ""),
+            "args": args,
+            "timeout_seconds": getattr(request, "timeout_seconds", None),
+        },
+    )
+    policy = PolicyDecision(outcome=PolicyOutcome.UNKNOWN, source=src)
+    resource = _resource_decision_from_config(resource_config, default_enforcement)
+    return AgentRuntimeAdmission(request=contract, policy=policy, resource=resource)
+
+
+def _execution_policy(response: Any, *, source: str) -> PolicyDecision:
+    """从 ``ExecuteResponse`` 的 status/action/risk/reason 回填最终策略证据。"""
+    status = _status_value(getattr(response, "status", None))
+    action = _status_value(getattr(response, "action", None))
+    risk = _status_value(getattr(response, "risk", None))
+    reason = str(getattr(response, "reason", "") or "")
+    error = str(getattr(response, "error", "") or "")
+    if action == "deny" or status in ("denied", "approval_required", "jit_required"):
+        outcome = PolicyOutcome.DENY
+    elif action == "confirm" or status == "confirmed":
+        outcome = PolicyOutcome.CONFIRM
+    elif action == "auto" or status in ("allowed", "success", "ok"):
+        outcome = PolicyOutcome.ALLOW
+    else:
+        outcome = PolicyOutcome.UNKNOWN
+    return PolicyDecision(
+        outcome=outcome,
+        risk=risk,
+        action=action,
+        reason=reason or error,
+        source=source,
+    )
+
+
+def execution_result_contract(
+    admission: AgentRuntimeAdmission,
+    response: Any,
+    *,
+    verified: bool | None = None,
+    degraded: bool = False,
+    detail: str = "",
+) -> RuntimeResultContract:
+    """把 ``ExecuteResponse`` 收敛成统一结果契约（执行入口路径）。
+
+    失败语义：succeeded / denied / cancelled ⇒ NONE/NONE；其余（含未知状态）
+    ⇒ EXECUTION/EXECUTION，未知状态绝不伪装成成功。
+    """
+    request = admission.request
+    status_value = _status_value(getattr(response, "status", None))
+    status = _EXEC_STATUS_MAP.get(status_value, RuntimeStatus.UNKNOWN)
+    policy = _execution_policy(response, source=admission.policy.source)
+    if status in (
+        RuntimeStatus.SUCCEEDED,
+        RuntimeStatus.DENIED,
+        RuntimeStatus.CANCELLED,
+    ):
+        failure_class = RuntimeFailureClass.NONE
+        stage = RuntimeFailureStage.NONE
+    else:
+        failure_class = RuntimeFailureClass.EXECUTION
+        stage = RuntimeFailureStage.EXECUTION
+    payload: dict[str, Any] = {
+        "tool": request.payload.get("tool", ""),
+        "status": status_value,
+        "risk": policy.risk,
+        "action": policy.action,
+        "reason": policy.reason,
+    }
+    execution_id = str(getattr(response, "execution_id", "") or "")
+    if execution_id:
+        payload["execution_id"] = execution_id
+    return RuntimeResultContract(
+        entry=request.entry,
+        request_id=request.request_id,
+        status=status,
+        run_id=request.run_id,
+        agent_id=request.agent_id,
+        workflow_id=request.workflow_id,
+        tool_call_id=request.tool_call_id,
+        policy=policy,
+        sandbox=sandbox_state_from_launch(response, detail=detail),
+        resource=replace(
+            admission.resource,
+            verified=verified,
+            degraded=degraded,
+            detail=detail or admission.resource.detail,
+        ),
+        failure_class=failure_class,
+        failure_stage=stage,
+        exit_code=getattr(response, "exit_code", None),
+        error=str(getattr(response, "error", "") or ""),
+        payload=payload,
+    )
+
+
+def _denied_execution_response(message: str) -> Any:
+    """hard 资源策略拿不到读回证据时，构造一个未执行即拒绝的 ExecuteResponse。"""
+    from .models import ExecuteResponse
+
+    return ExecuteResponse(
+        status="denied",
+        exit_code=-1,
+        error=message,
+        reason=message,
+    )
+
+
+async def execute_with_runtime(
+    gateway: Any,
+    request: Any,
+    *,
+    entry: RuntimeEntry | str,
+    request_id: str = "",
+    source: str = "",
+    source_type: str = "",
+    resource_config: Mapping[str, Any] | None = None,
+    default_enforcement: str | None = None,
+    run_id: str | None = None,
+    workflow_id: str | None = None,
+    tool_call_id: str | None = None,
+) -> Any:
+    """四个执行入口共用的唯一包装器。
+
+    - 正常路径：``admission → gateway.execute(request) → result contract →
+      response.model_copy(update={"runtime": contract})``；
+    - hard 且 verified 不为 True：**不调用 gateway**，返回 denied 的
+      ``ExecuteResponse``，并在 runtime 中保留 ``requires_refusal=True``。
+    """
+    admission = prepare_execution(
+        request,
+        entry=entry,
+        request_id=request_id,
+        source=source,
+        source_type=source_type,
+        resource_config=resource_config,
+        default_enforcement=default_enforcement,
+        run_id=run_id,
+        workflow_id=workflow_id,
+        tool_call_id=tool_call_id,
+    )
+    if admission.resource.requires_refusal:
+        response = _denied_execution_response("resource limits cannot be verified")
+    else:
+        response = await gateway.execute(request)
+    contract = execution_result_contract(admission, response)
+    if hasattr(response, "model_copy"):
+        return response.model_copy(update={"runtime": contract})
+    return response

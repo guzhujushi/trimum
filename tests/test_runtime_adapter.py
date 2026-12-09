@@ -465,3 +465,231 @@ def test_inlined_delegation_constants_match_truth():
     assert ra.STATUS_CRASHED == _delegation.STATUS_CRASHED
     assert ra.STATUS_REJECTED == _delegation.STATUS_REJECTED
     assert ra.STATUS_BUDGET_EXHAUSTED == _delegation.STATUS_BUDGET_EXHAUSTED
+
+
+# ---------- R1-10c：执行入口统一契约 ----------
+
+from trimum_core.models import (
+    Action,
+    ExecuteRequest,
+    ExecuteResponse,
+    RiskLevel,
+    SourceType,
+    ToolType,
+)
+
+
+def _exec_request(**overrides):
+    data = dict(
+        tool=ToolType.SHELL,
+        args=["echo", "hi"],
+        agent_id="a-1",
+        cwd="/tmp",
+        env={"K": "V"},
+        timeout_seconds=12.0,
+        source_type=SourceType.AI,
+    )
+    data.update(overrides)
+    return ExecuteRequest(**data)
+
+
+def test_prepare_execution_contract_fields():
+    admission = ra.prepare_execution(
+        _exec_request(), entry=RuntimeEntry.ASK, request_id="req-x"
+    )
+    assert admission.request.entry is RuntimeEntry.ASK
+    assert admission.request.request_id == "req-x"
+    assert admission.request.source == ra.ASK_SOURCE
+    assert admission.request.source_type == "ai"
+    assert admission.request.argv == ("echo", "hi")
+    assert admission.request.cwd == "/tmp"
+    assert admission.request.environment == {"K": "V"}
+    assert admission.request.agent_id == "a-1"
+    assert admission.request.payload["tool"] == "shell"
+    assert admission.request.payload["args"] == ["echo", "hi"]
+    assert admission.request.payload["timeout_seconds"] == 12.0
+    assert admission.policy.outcome is PolicyOutcome.UNKNOWN
+    assert admission.resource.enforcement == "soft"
+    assert admission.resource.verified is None
+
+
+def test_prepare_execution_default_source_per_entry():
+    pairs = [
+        (RuntimeEntry.ASK, ra.ASK_SOURCE),
+        (RuntimeEntry.EXEC, ra.EXEC_SOURCE),
+        (RuntimeEntry.HTTP_EXECUTE, ra.HTTP_EXECUTE_SOURCE),
+        (RuntimeEntry.WORKFLOW_RUNTIME, ra.WORKFLOW_RUNTIME_SOURCE),
+    ]
+    for entry, expected_source in pairs:
+        admission = ra.prepare_execution(_exec_request(), entry=entry)
+        assert admission.request.source == expected_source
+        assert admission.request.request_id
+
+
+def test_prepare_execution_accepts_string_entry():
+    admission = ra.prepare_execution(_exec_request(), entry="http.execute")
+    assert admission.request.entry is RuntimeEntry.HTTP_EXECUTE
+
+
+def test_execution_result_success_maps_succeeded():
+    admission = ra.prepare_execution(
+        _exec_request(), entry=RuntimeEntry.EXEC, request_id="r1"
+    )
+    response = ExecuteResponse(
+        execution_id="e1",
+        status="allowed",
+        output="hi",
+        risk=RiskLevel.LOW,
+        action=Action.AUTO,
+        sandbox="workspace-write",
+        seccomp="strict",
+    )
+    runtime = ra.execution_result_contract(admission, response)
+    assert runtime.entry is RuntimeEntry.EXEC
+    assert runtime.request_id == "r1"
+    assert runtime.status is RuntimeStatus.SUCCEEDED
+    assert runtime.policy.outcome is PolicyOutcome.ALLOW
+    assert runtime.policy.risk == "low"
+    assert runtime.policy.action == "auto"
+    assert runtime.sandbox.sandbox == "workspace-write"
+    assert runtime.sandbox.seccomp == "strict"
+    assert runtime.sandbox.enforcing is True
+    assert runtime.failure_class is RuntimeFailureClass.NONE
+    assert runtime.failure_stage is RuntimeFailureStage.NONE
+    assert runtime.exit_code == 0
+    assert runtime.payload["execution_id"] == "e1"
+
+
+def test_execution_result_denied_maps_denied_no_failure():
+    admission = ra.prepare_execution(_exec_request(), entry=RuntimeEntry.EXEC)
+    response = ExecuteResponse(
+        status="denied",
+        risk=RiskLevel.HIGH,
+        action=Action.DENY,
+        reason="blocked by policy",
+        exit_code=126,
+    )
+    runtime = ra.execution_result_contract(admission, response)
+    assert runtime.status is RuntimeStatus.DENIED
+    assert runtime.policy.outcome is PolicyOutcome.DENY
+    assert runtime.policy.reason == "blocked by policy"
+    assert runtime.failure_class is RuntimeFailureClass.NONE
+    assert runtime.failure_stage is RuntimeFailureStage.NONE
+    assert runtime.exit_code == 126
+
+
+def test_execution_result_error_maps_failed_execution():
+    admission = ra.prepare_execution(_exec_request(), entry=RuntimeEntry.EXEC)
+    response = ExecuteResponse(status="error", error="boom", exit_code=1)
+    runtime = ra.execution_result_contract(admission, response)
+    assert runtime.status is RuntimeStatus.FAILED
+    assert runtime.failure_class is RuntimeFailureClass.EXECUTION
+    assert runtime.failure_stage is RuntimeFailureStage.EXECUTION
+    assert runtime.error == "boom"
+
+
+def test_execution_result_jit_required_denied():
+    admission = ra.prepare_execution(_exec_request(), entry=RuntimeEntry.EXEC)
+    response = ExecuteResponse(
+        status="jit_required", action=Action.CONFIRM, reason="jit token required"
+    )
+    runtime = ra.execution_result_contract(admission, response)
+    assert runtime.status is RuntimeStatus.DENIED
+    assert runtime.policy.outcome is PolicyOutcome.DENY
+    assert runtime.failure_class is RuntimeFailureClass.NONE
+    assert runtime.failure_stage is RuntimeFailureStage.NONE
+
+
+def test_execution_result_unknown_status_fails_closed():
+    admission = ra.prepare_execution(_exec_request(), entry=RuntimeEntry.EXEC)
+    runtime = ra.execution_result_contract(admission, ExecuteResponse(status="weird"))
+    assert runtime.status is RuntimeStatus.UNKNOWN
+    assert runtime.failure_class is RuntimeFailureClass.EXECUTION
+    assert runtime.failure_stage is RuntimeFailureStage.EXECUTION
+
+
+def test_execute_response_has_runtime_field_default_none():
+    assert ExecuteResponse().runtime is None
+
+
+@pytest.mark.asyncio
+async def test_execute_with_runtime_attaches_contract():
+    class FakeGateway:
+        def __init__(self):
+            self.calls = 0
+
+        async def execute(self, request):
+            self.calls += 1
+            return ExecuteResponse(status="success", output="ok")
+
+    gateway = FakeGateway()
+    response = await ra.execute_with_runtime(
+        gateway,
+        _exec_request(),
+        entry=RuntimeEntry.HTTP_EXECUTE,
+        request_id="r-http",
+    )
+    assert gateway.calls == 1
+    assert response.runtime is not None
+    assert response.runtime.entry is RuntimeEntry.HTTP_EXECUTE
+    assert response.runtime.request_id == "r-http"
+    assert response.runtime.status is RuntimeStatus.SUCCEEDED
+
+
+@pytest.mark.asyncio
+async def test_execute_with_runtime_hard_unverified_refuses_before_gateway():
+    class BoomGateway:
+        async def execute(self, request):
+            raise AssertionError("gateway must not run under unverified hard policy")
+
+    response = await ra.execute_with_runtime(
+        BoomGateway(),
+        _exec_request(),
+        entry=RuntimeEntry.EXEC,
+        resource_config={"resource_enforcement": "hard"},
+    )
+    assert response.status == "denied"
+    assert "resource limits cannot be verified" in response.error
+    assert response.runtime.resource.requires_refusal is True
+    assert response.runtime.status is RuntimeStatus.DENIED
+
+
+@pytest.mark.asyncio
+async def test_three_entry_same_request_same_decision():
+    class FakeGateway:
+        async def execute(self, request):
+            return ExecuteResponse(
+                status="allowed",
+                risk=RiskLevel.MEDIUM,
+                action=Action.AUTO,
+                sandbox="readonly",
+                seccomp="l1",
+            )
+
+    results = []
+    for entry in (RuntimeEntry.ASK, RuntimeEntry.EXEC, RuntimeEntry.HTTP_EXECUTE):
+        response = await ra.execute_with_runtime(
+            FakeGateway(),
+            _exec_request(),
+            entry=entry,
+            request_id="same-req",
+            resource_config={"resource_enforcement": "soft"},
+        )
+        results.append(response.runtime)
+
+    first = results[0]
+    for runtime in results[1:]:
+        assert runtime.request_id == first.request_id == "same-req"
+        assert runtime.policy.outcome is first.policy.outcome
+        assert runtime.policy.risk == first.policy.risk
+        assert runtime.policy.action == first.policy.action
+        assert runtime.policy.reason == first.policy.reason
+        assert runtime.sandbox == first.sandbox
+        assert runtime.resource.enforcement == first.resource.enforcement
+        assert runtime.resource.requested == first.resource.requested
+        assert runtime.status is first.status
+    assert [runtime.entry for runtime in results] == [
+        RuntimeEntry.ASK,
+        RuntimeEntry.EXEC,
+        RuntimeEntry.HTTP_EXECUTE,
+    ]
