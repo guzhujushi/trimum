@@ -576,20 +576,23 @@ def create_app(config: Config) -> FastAPI:
         """Execute a tool command via Tool Gateway."""
         response = await execute_with_runtime(state.tool_gateway, request, entry=RuntimeEntry.HTTP_EXECUTE)
         # Publish event
-        state.event_bus.publish(
-            SystemEvent(
-                event_type="tool.executed",
-                source=request.agent_id or "api",
-                severity="info",
-                payload={
-                    "tool": request.tool.value,
-                    "command": " ".join(request.args),
-                    "status": response.status,
-                    "risk": response.risk.value,
-                    "execution_id": response.execution_id,
-                },
+        try:
+            await state.event_bus.publish(
+                SystemEvent(
+                    event_type="tool.executed",
+                    source=request.agent_id or "api",
+                    severity="info",
+                    payload={
+                        "tool": request.tool.value,
+                        "command": " ".join(request.args),
+                        "status": response.status,
+                        "risk": response.risk.value,
+                        "execution_id": response.execution_id,
+                    },
+                )
             )
-        )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("event_bus.publish failed for tool.executed: %s", exc)
         return response
 
     @app.post("/api/execute/check")

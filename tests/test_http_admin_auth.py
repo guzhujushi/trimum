@@ -134,3 +134,60 @@ def test_http_execute_uses_runtime_wrapper_and_preserves_request(tmp_path, monke
     assert runtime["request_id"]
     assert seen["request"].agent_id == "api"
     assert seen["request"].args == ["echo", "hi"]
+
+
+def _install_fake_execute_gateway(app):
+    from trimum_core.models import ExecuteResponse
+
+    class FakeGateway:
+        async def execute(self, request):
+            return ExecuteResponse(status="success", output="hi\n", exit_code=0)
+
+    app.state.trimum.tool_gateway = FakeGateway()
+
+
+def test_http_execute_publishes_tool_executed_event(tmp_path, monkeypatch):
+    """POST /api/execute 必须真的把 tool.executed 写进 EventBus 历史。"""
+    monkeypatch.delenv(ADMIN_TOKEN_ENV, raising=False)
+    config = build_config(tmp_path)
+    config.set("core.http_admin_token", STRONG_TOKEN)
+    app = create_app(config)
+    _install_fake_execute_gateway(app)
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/execute",
+        json={"tool": "shell", "args": ["echo", "hi"], "agent_id": "api", "source_type": "human"},
+        headers={ADMIN_TOKEN_HEADER: STRONG_TOKEN},
+    )
+    assert response.status_code == 200
+    events = app.state.trimum.event_bus.get_history(limit=100)
+    tool_events = [event for event in events if event.event_type == "tool.executed"]
+    assert tool_events
+    payload = tool_events[-1].payload
+    assert payload["tool"] == "shell"
+    assert payload["command"] == "echo hi"
+    assert payload["status"] == "success"
+
+
+def test_http_execute_survives_event_publish_failure(tmp_path, monkeypatch):
+    """观测失败不许拖垮业务：publish 抛错时接口仍 200。"""
+    monkeypatch.delenv(ADMIN_TOKEN_ENV, raising=False)
+    config = build_config(tmp_path)
+    config.set("core.http_admin_token", STRONG_TOKEN)
+    app = create_app(config)
+    _install_fake_execute_gateway(app)
+
+    async def boom(event):
+        raise RuntimeError("bus down")
+
+    monkeypatch.setattr(app.state.trimum.event_bus, "publish", boom)
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/execute",
+        json={"tool": "shell", "args": ["echo", "hi"], "agent_id": "api", "source_type": "human"},
+        headers={ADMIN_TOKEN_HEADER: STRONG_TOKEN},
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == "success"
