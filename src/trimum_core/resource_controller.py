@@ -20,7 +20,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 try:
     import psutil
@@ -73,6 +73,21 @@ class ResourceLimits:
     pids_max: int | None = None
 
 
+@dataclass(frozen=True)
+class ResourcePolicy:
+    """只读资源策略：执行模式 + 上限 + 证据来源 + 本策略显式收紧过的字段。
+
+    ``limits`` 里的非正数上限沿用 :class:`ResourceLimits` 的 sentinel 语义
+    （非正数 = 该维无限制）；``specified`` 只记录真正被显式指定过的字段，
+    用于区分「默认回落」与「上层明确收紧」。
+    """
+
+    enforcement: str = "soft"
+    limits: ResourceLimits = field(default_factory=ResourceLimits)
+    source: str = "default"
+    specified: frozenset[str] = frozenset()
+
+
 @dataclass
 class Violation:
     """A single resource limit violation."""
@@ -100,12 +115,17 @@ class CgroupApplyResult:
     back and matched the requested values.  ``None`` means the controller
     could not verify that dimension (for example, non-cgroup platforms);
     callers enforcing a *hard* limit must treat ``None`` as failure.
+    ``cpu_max`` / ``memory_max`` are the actual text values read back from
+    the kernel at prepare time (empty string when unreadable); hard callers
+    must use them to prove the limits really landed in the kernel.
     """
 
     applied: bool
     verified: bool | None = None
     detail: str = ""
     limits_verified: bool | None = None
+    cpu_max: str = ""
+    memory_max: str = ""
 
     @property
     def enforced(self) -> bool:
@@ -722,6 +742,9 @@ class CgroupV2Controller(ResourceController):
                 detail=detail,
             )
 
+        actual_cpu = self._read_text(agent_id, "cpu.max") or ""
+        actual_memory = self._read_text(agent_id, "memory.max") or ""
+
         mismatches = []
         for name, expected in controls.items():
             actual = self._read_text(agent_id, name)
@@ -733,6 +756,8 @@ class CgroupV2Controller(ResourceController):
                 verified=None,
                 limits_verified=False,
                 detail="limit readback mismatch: " + "; ".join(mismatches),
+                cpu_max=actual_cpu,
+                memory_max=actual_memory,
             )
         return CgroupApplyResult(
             applied=True,
@@ -741,6 +766,8 @@ class CgroupV2Controller(ResourceController):
             detail=(
                 f"limits verified ({controls})"
             ),
+            cpu_max=actual_cpu,
+            memory_max=actual_memory,
         )
 
     def preexec_hook(self, agent_id: str) -> Callable[[], None]:
@@ -771,6 +798,8 @@ class CgroupV2Controller(ResourceController):
                 verified=False,
                 limits_verified=prepared.limits_verified,
                 detail=detail,
+                cpu_max=prepared.cpu_max,
+                memory_max=prepared.memory_max,
             )
 
         pids = await self.assigned_pids(agent_id)
@@ -780,6 +809,8 @@ class CgroupV2Controller(ResourceController):
                 verified=None,
                 limits_verified=prepared.limits_verified,
                 detail=prepared.detail + "; cgroup.procs is empty or unreadable",
+                cpu_max=prepared.cpu_max,
+                memory_max=prepared.memory_max,
             )
         if pid in pids:
             return CgroupApplyResult(
@@ -787,12 +818,16 @@ class CgroupV2Controller(ResourceController):
                 verified=True,
                 limits_verified=prepared.limits_verified,
                 detail=prepared.detail + "; pid listed",
+                cpu_max=prepared.cpu_max,
+                memory_max=prepared.memory_max,
             )
         return CgroupApplyResult(
             applied=True,
             verified=False,
             limits_verified=prepared.limits_verified,
             detail=prepared.detail + "; pid is not listed in cgroup.procs",
+            cpu_max=prepared.cpu_max,
+            memory_max=prepared.memory_max,
         )
 
     async def kill_cgroup(self, agent_id: str) -> bool:
@@ -937,53 +972,227 @@ class TokenUsageTracker:
             self._timestamps.pop(agent_id, None)
 
 
-def resource_limits_from_config(config: dict[str, Any] | None) -> ResourceLimits:
-    """Build :class:`ResourceLimits` from a ``resource_limits`` mapping.
+_LIMIT_CAP_FIELDS = (
+    "max_cpu_percent",
+    "max_memory_mb",
+    "max_file_writes_per_minute",
+    "max_network_requests_per_minute",
+)
+_LIMIT_OPTIONAL_FIELDS = ("memory_high_bytes", "swap_max_bytes", "pids_max")
 
-    Accepted keys mirror :class:`ResourceLimits` fields.  Unknown keys are
-    ignored and missing keys fall back to the dataclass defaults.
+
+def _coerce_limit_number(value: Any, template: float | int) -> float | int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return type(template)(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _tighten_cap(old: float | int, new: float | int) -> float | int:
+    """取交集：非正数=无限制；已有限制时 new<=0 不得放宽。"""
+    positives = [value for value in (old, new) if value > 0]
+    if not positives:
+        return type(old)(0)
+    tightest = min(positives)
+    if isinstance(old, int) and not isinstance(old, bool) and isinstance(tightest, float):
+        # 整型 base 遇到正小数时不能截断成 0（0 = 无限制 sentinel，等于放宽）。
+        return int(tightest) if tightest.is_integer() else tightest
+    return type(old)(tightest)
+
+
+def _bound_source(policy: ResourcePolicy, fallback: str) -> str:
+    """层来源标签：裸构造的策略 source 是默认 "default"，不能冒充审计来源。"""
+    return fallback if policy.source in ("", "default") else policy.source
+
+
+def _tighten_optional(old: int | None, new: int | None) -> int | None:
+    if old is None:
+        return new
+    if new is None:
+        return old
+    return min(old, new)
+
+
+def _apply_policy_bound(
+    base: ResourcePolicy,
+    bound: ResourcePolicy,
+    *,
+    source: str,
+) -> ResourcePolicy:
+    """把 ``bound`` 当成上限压到 ``base`` 上；只收紧、不放宽。"""
+    limits = replace(base.limits)
+    specified = set(base.specified)
+    changed = False
+    for key in _LIMIT_CAP_FIELDS:
+        if key not in bound.specified:
+            continue
+        old = getattr(base.limits, key)
+        value = _tighten_cap(old, getattr(bound.limits, key))
+        if value != old:
+            changed = True
+        setattr(limits, key, value)
+        specified.add(key)
+    for key in _LIMIT_OPTIONAL_FIELDS:
+        if key not in bound.specified:
+            continue
+        old = getattr(base.limits, key)
+        value = _tighten_optional(old, getattr(bound.limits, key))
+        if value != old:
+            changed = True
+        setattr(limits, key, value)
+        specified.add(key)
+    enforcement = (
+        "hard" if "hard" in (base.enforcement, bound.enforcement) else "soft"
+    )
+    if enforcement == "hard" and base.enforcement != "hard":
+        policy_source = source
+    elif changed:
+        policy_source = source
+    else:
+        policy_source = base.source
+    return ResourcePolicy(
+        enforcement=enforcement,
+        limits=limits,
+        source=policy_source,
+        specified=frozenset(specified),
+    )
+
+
+def resource_policy_from_config(
+    config: Mapping[str, Any] | None,
+    *,
+    base: ResourcePolicy | None = None,
+    source: str = "request",
+    default_enforcement: str | None = None,
+) -> ResourcePolicy:
+    """解析单层 config 并压到 ``base`` 上。
+
+    接受与旧 ``resource_limits_from_config`` 相同的形状：``resource_limits`` 嵌套
+    dict 和顶层同名字段都认；缺失/坏值/未知键静默跳过。默认 ``ResourceLimits()``
+    只是缺省回落，不属于「已显式收紧」层，所以显式 `0` 仍能表示「该维无限制」；
+    一旦 base.specified 里已有该字段，后层只能用正数继续收紧。
     """
-
+    parent = base or ResourcePolicy()
     mapping: dict[str, Any] = {}
-    if config:
+    if isinstance(config, Mapping):
         nested = config.get("resource_limits")
-        if isinstance(nested, dict):
+        if isinstance(nested, Mapping):
             mapping.update(nested)
-        # Top-level keys are also accepted so callers can pass ``SpawnRequest.config``
-        # directly without wrapping them in a nested ``resource_limits`` dict.
-        for key in (
-            "max_cpu_percent",
-            "max_memory_mb",
-            "max_file_writes_per_minute",
-            "max_network_requests_per_minute",
-            "memory_high_bytes", "swap_max_bytes", "pids_max",
-        ):
+        for key in (*_LIMIT_CAP_FIELDS, *_LIMIT_OPTIONAL_FIELDS):
             if key in config:
                 mapping[key] = config[key]
 
-    def _number(value: Any, default: float | int) -> float | int:
-        if value is None or isinstance(value, bool):
-            return default
-        try:
-            return type(default)(value)
-        except (TypeError, ValueError):
-            return default
+    limits = replace(parent.limits)
+    specified = set(parent.specified)
+    changed = False
+    defaults = ResourceLimits()
+    for key in _LIMIT_CAP_FIELDS:
+        if key not in mapping:
+            continue
+        value = _coerce_limit_number(mapping[key], getattr(defaults, key))
+        if value is None:
+            continue
+        old = getattr(parent.limits, key)
+        if key in parent.specified:
+            value = _tighten_cap(old, value)
+        if value != old:
+            changed = True
+        setattr(limits, key, value)
+        specified.add(key)
+    for key in _LIMIT_OPTIONAL_FIELDS:
+        if key not in mapping:
+            continue
+        value = mapping[key]
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            continue
+        old = getattr(parent.limits, key)
+        if key in parent.specified:
+            value = _tighten_optional(old, value)
+        if value != old:
+            changed = True
+        setattr(limits, key, value)
+        specified.add(key)
 
-    return ResourceLimits(
-        memory_high_bytes=mapping.get("memory_high_bytes"),
-        swap_max_bytes=mapping.get("swap_max_bytes"),
-        pids_max=mapping.get("pids_max"),
-        max_cpu_percent=_number(mapping.get("max_cpu_percent"), ResourceLimits().max_cpu_percent),
-        max_memory_mb=_number(mapping.get("max_memory_mb"), ResourceLimits().max_memory_mb),
-        max_file_writes_per_minute=_number(
-            mapping.get("max_file_writes_per_minute"),
-            ResourceLimits().max_file_writes_per_minute,
-        ),
-        max_network_requests_per_minute=_number(
-            mapping.get("max_network_requests_per_minute"),
-            ResourceLimits().max_network_requests_per_minute,
-        ),
+    layer_enforcement = None
+    if isinstance(config, Mapping):
+        layer_enforcement = _normalize_enforcement(config.get("resource_enforcement"))
+        if layer_enforcement is None:
+            nested = config.get("resource_limits")
+            if isinstance(nested, Mapping):
+                layer_enforcement = _normalize_enforcement(nested.get("enforcement"))
+    if layer_enforcement is None:
+        layer_enforcement = _normalize_enforcement(default_enforcement)
+    enforcement = (
+        "hard"
+        if "hard" in (parent.enforcement, layer_enforcement or parent.enforcement)
+        else "soft"
     )
+    if enforcement == "hard" and parent.enforcement != "hard":
+        policy_source = source
+    elif changed:
+        policy_source = source
+    else:
+        policy_source = parent.source
+    return ResourcePolicy(
+        enforcement=enforcement,
+        limits=limits,
+        source=policy_source,
+        specified=frozenset(specified),
+    )
+
+
+def resolve_resource_policy(
+    *,
+    explicit: ResourcePolicy | None = None,
+    request_config: Mapping[str, Any] | None = None,
+    manager_config: Mapping[str, Any] | None = None,
+    parent: ResourcePolicy | None = None,
+    source: str = "runtime",
+) -> ResourcePolicy:
+    """按 默认 → 全局配置 → env → 请求 → 父策略 → 显式策略 合并。
+
+    每一层只能收紧上一层；``TRIMUM_RESOURCE_ENFORCEMENT`` 是唯一被读取的 env，
+    且只影响 enforcement。纯函数，不读配置文件以外的状态。
+    """
+    policy = ResourcePolicy()
+    if manager_config is not None:
+        policy = resource_policy_from_config(
+            manager_config, base=policy, source="manager"
+        )
+    env_enforcement = _normalize_enforcement(
+        os.environ.get("TRIMUM_RESOURCE_ENFORCEMENT")
+    )
+    if env_enforcement is not None:
+        policy = _apply_policy_bound(
+            policy,
+            ResourcePolicy(enforcement=env_enforcement, source="env"),
+            source="env",
+        )
+    if request_config is not None:
+        policy = resource_policy_from_config(
+            request_config, base=policy, source="request"
+        )
+    if parent is not None:
+        policy = _apply_policy_bound(
+            policy, parent, source=_bound_source(parent, "parent")
+        )
+    if explicit is not None:
+        policy = _apply_policy_bound(
+            policy, explicit, source=_bound_source(explicit, "explicit")
+        )
+    return policy
+
+
+def resource_limits_from_config(config: dict[str, Any] | None) -> ResourceLimits:
+    """兼容包装：保留 2026-12-09 的逐字段行为（含显式 0 = 无限制）。
+
+    缺省字段仍回落到 :class:`ResourceLimits` 默认值；非法值静默跳过。
+    """
+    return resource_policy_from_config(config, source="request").limits
 
 
 def _normalize_enforcement(value: Any) -> str | None:
@@ -1063,12 +1272,15 @@ __all__ = [
     "ResourceCheckResult",
     "ResourceController",
     "ResourceLimits",
+    "ResourcePolicy",
     "ResourceUsage",
     "TokenUsage",
     "TokenUsageTracker",
     "Violation",
     "create_resource_controller",
     "default_resource_enforcement",
+    "resolve_resource_policy",
     "resource_enforcement_from_config",
     "resource_limits_from_config",
+    "resource_policy_from_config",
 ]

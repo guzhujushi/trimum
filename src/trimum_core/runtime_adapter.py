@@ -25,8 +25,10 @@ from typing import Any, Mapping
 
 from .resource_controller import (
     default_resource_enforcement,
+    resolve_resource_policy,
     resource_enforcement_from_config,
     resource_limits_from_config,
+    ResourcePolicy,
 )
 from .runtime_contract import (
     PolicyDecision,
@@ -112,6 +114,7 @@ class AgentRuntimeAdmission:
     request: RuntimeRequestContract
     policy: PolicyDecision
     resource: ResourceDecision
+    resource_policy: ResourcePolicy | None = None
 
 
 def _status_value(status: Any) -> str:
@@ -124,29 +127,55 @@ def _status_value(status: Any) -> str:
     return str(value).strip().lower()
 
 
-def _resource_decision_from_config(
+def _resolve_policy_for_config(
     config: Mapping[str, Any] | None,
     default_enforcement: str | None = None,
-) -> ResourceDecision:
-    """从任意形状的 resource config 构造准入期 ResourceDecision。
+    manager_config: Mapping[str, Any] | None = None,
+) -> ResourcePolicy:
+    """从任意形状的 resource config 解析唯一的 ResourcePolicy。
 
-    准入阶段只给「申请值」证据：``verified=None``（尚未执行读回）、
-    ``degraded=False``。hard 模式下 ``verified is None`` ⇒
-    ``requires_refusal is True``，绝不把 hard 伪装成已验证。
+    统一走 ``resolve_resource_policy``（默认 → manager → env → 请求），
+    保证各入口的 enforcement / limits 逐字段同源；一次 spawn 只解析这一次。
     """
-    cfg: dict[str, Any] = dict(config) if config else {}
+    cfg: dict[str, Any] = dict(config) if isinstance(config, Mapping) else {}
+    manager_cfg = (
+        dict(manager_config) if isinstance(manager_config, Mapping) else None
+    )
     if default_enforcement is None:
         default_enforcement = default_resource_enforcement()
-    enforcement = resource_enforcement_from_config(
-        cfg, default=default_enforcement
+    if manager_cfg is None:
+        manager_cfg = {"resource_enforcement": default_enforcement}
+    return resolve_resource_policy(
+        request_config=cfg or None,
+        manager_config=manager_cfg,
+        source="runtime",
     )
-    requested = dataclasses.asdict(resource_limits_from_config(cfg))
+
+
+def _resource_decision_from_policy(policy: ResourcePolicy) -> ResourceDecision:
+    """把已解析的 ResourcePolicy 投影为准入期 ResourceDecision。
+
+    准入阶段仍只有申请值：``verified=None``（尚未执行读回）、
+    ``degraded=False``；hard 模式下 ``verified is None`` ⇒
+    ``requires_refusal is True``，绝不把 hard 伪装成已验证。
+    """
     return ResourceDecision(
-        enforcement=enforcement,
-        requested=requested,
+        enforcement=policy.enforcement,
+        requested=dataclasses.asdict(policy.limits),
         verified=None,
         degraded=False,
         detail="",
+    )
+
+
+def _resource_decision_from_config(
+    config: Mapping[str, Any] | None,
+    default_enforcement: str | None = None,
+    manager_config: Mapping[str, Any] | None = None,
+) -> ResourceDecision:
+    """从任意形状的 resource config 构造准入期 ResourceDecision（兼容入口）。"""
+    return _resource_decision_from_policy(
+        _resolve_policy_for_config(config, default_enforcement, manager_config)
     )
 
 
@@ -159,6 +188,7 @@ def prepare_spawn(
     default_enforcement: str | None = None,
     run_id: str | None = None,
     workflow_id: str | None = None,
+    manager_config: Mapping[str, Any] | None = None,
 ) -> AgentRuntimeAdmission:
     """把 ``AgentManager.spawn`` 的 ``SpawnRequest`` 归一化为统一准入证据。"""
     rid = request_id if request_id else new_request_id("spawn")
@@ -178,13 +208,21 @@ def prepare_spawn(
         workflow_id=workflow_id,
         payload=payload,
     )
-    policy = PolicyDecision(
+    policy_decision = PolicyDecision(
         outcome=PolicyOutcome.ALLOW,
         reason="spawn admitted",
         source=src,
     )
-    resource = _resource_decision_from_config(config, default_enforcement)
-    return AgentRuntimeAdmission(request=contract, policy=policy, resource=resource)
+    resource_policy = _resolve_policy_for_config(
+        config, default_enforcement, manager_config
+    )
+    resource = _resource_decision_from_policy(resource_policy)
+    return AgentRuntimeAdmission(
+        request=contract,
+        policy=policy_decision,
+        resource=resource,
+        resource_policy=resource_policy,
+    )
 
 
 def prepare_delegation(
@@ -197,6 +235,7 @@ def prepare_delegation(
     default_enforcement: str | None = None,
     run_id: str | None = None,
     workflow_id: str | None = None,
+    manager_config: Mapping[str, Any] | None = None,
 ) -> AgentRuntimeAdmission:
     """把 ``delegation.run_agent`` 的 ``DelegationPlan`` 归一化为统一准入证据。
 
@@ -242,7 +281,9 @@ def prepare_delegation(
             reason=str(getattr(plan, "reason", "") or ""),
             source=src,
         )
-    resource = _resource_decision_from_config(resource_config, default_enforcement)
+    resource = _resource_decision_from_config(
+        resource_config, default_enforcement, manager_config
+    )
     return AgentRuntimeAdmission(request=contract, policy=policy, resource=resource)
 
 
@@ -274,6 +315,8 @@ def spawn_result_contract(
     verified: bool | None = None,
     degraded: bool = False,
     detail: str = "",
+    cpu_max: str = "",
+    memory_max: str = "",
     failure_stage: RuntimeFailureStage = RuntimeFailureStage.EXECUTION,
 ) -> RuntimeResultContract:
     """把 ``SpawnResponse`` 收敛成统一结果契约（spawn 路径）。"""
@@ -304,6 +347,8 @@ def spawn_result_contract(
             verified=verified,
             degraded=degraded,
             detail=detail or admission.resource.detail,
+            cpu_max=cpu_max,
+            memory_max=memory_max,
         ),
         failure_class=failure_class,
         failure_stage=stage,
@@ -324,6 +369,8 @@ def delegation_result_contract(
     verified: bool | None = None,
     degraded: bool = False,
     detail: str = "",
+    cpu_max: str = "",
+    memory_max: str = "",
 ) -> RuntimeResultContract:
     """把 ``DelegationResult`` 收敛成统一结果契约（delegation 路径）。
 
@@ -380,6 +427,8 @@ def delegation_result_contract(
             verified=verified,
             degraded=degraded,
             detail=detail or admission.resource.detail,
+            cpu_max=cpu_max,
+            memory_max=memory_max,
         ),
         failure_class=failure_class,
         failure_stage=stage,
@@ -429,6 +478,7 @@ def prepare_execution(
     run_id: str | None = None,
     workflow_id: str | None = None,
     tool_call_id: str | None = None,
+    manager_config: Mapping[str, Any] | None = None,
 ) -> AgentRuntimeAdmission:
     """把 ``ExecuteRequest`` 归一化为执行入口的统一准入证据。
 
@@ -463,7 +513,9 @@ def prepare_execution(
         },
     )
     policy = PolicyDecision(outcome=PolicyOutcome.UNKNOWN, source=src)
-    resource = _resource_decision_from_config(resource_config, default_enforcement)
+    resource = _resource_decision_from_config(
+        resource_config, default_enforcement, manager_config
+    )
     return AgentRuntimeAdmission(request=contract, policy=policy, resource=resource)
 
 
@@ -498,6 +550,8 @@ def execution_result_contract(
     verified: bool | None = None,
     degraded: bool = False,
     detail: str = "",
+    cpu_max: str = "",
+    memory_max: str = "",
 ) -> RuntimeResultContract:
     """把 ``ExecuteResponse`` 收敛成统一结果契约（执行入口路径）。
 
@@ -543,6 +597,8 @@ def execution_result_contract(
             verified=verified,
             degraded=degraded,
             detail=detail or admission.resource.detail,
+            cpu_max=cpu_max,
+            memory_max=memory_max,
         ),
         failure_class=failure_class,
         failure_stage=stage,

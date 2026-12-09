@@ -11,7 +11,7 @@ import asyncio
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Dict, Optional
+from typing import Any, Callable, Dict, Mapping, Optional
 
 import psutil
 
@@ -20,11 +20,10 @@ from .logger import get_logger
 from .models import AgentInfo, AgentStatus, SpawnRequest, SpawnResponse
 from .resource_controller import (
     CgroupApplyResult,
+    ResourceLimits,
     ResourceController,
     create_resource_controller,
     default_resource_enforcement,
-    resource_enforcement_from_config,
-    resource_limits_from_config,
 )
 from .runtime_adapter import prepare_spawn, spawn_result_contract
 from .runtime_contract import RuntimeFailureStage
@@ -35,6 +34,27 @@ log = get_logger("trimum_core.agent_manager")
 def _short_uuid() -> str:
     """Return a short (8-char) hex fragment of a UUID."""
     return uuid.uuid4().hex[:8]
+
+
+def _manager_resource_config(explicit_enforcement: str | None) -> dict[str, Any]:
+    """读取全局 agent_manager 资源配置；缺失/坏配置静默返回空映射。"""
+    config: dict[str, Any] = {}
+    try:
+        from .config import Config
+
+        raw_limits = Config().get("agent_manager.resource_limits")
+        raw_enforcement = Config().get("agent_manager.resource_enforcement")
+    except Exception:
+        raw_limits = None
+        raw_enforcement = None
+    if isinstance(raw_limits, Mapping):
+        config["resource_limits"] = dict(raw_limits)
+    if explicit_enforcement is not None:
+        config["resource_enforcement"] = explicit_enforcement
+    elif isinstance(raw_enforcement, str) and raw_enforcement.strip():
+        config["resource_enforcement"] = raw_enforcement
+    return config
+
 
 
 class AgentManager:
@@ -59,6 +79,8 @@ class AgentManager:
         self._health_check_interval = health_check_interval
         self._agents_root = agents_root
         self._resource_controller = resource_controller or create_resource_controller()
+        # R1-11a：不再缓存 manager 配置；每次 spawn 时重读最新配置。
+        self._resource_enforcement_explicit = resource_enforcement
         self._resource_enforcement = (
             resource_enforcement or default_resource_enforcement()
         )
@@ -106,11 +128,15 @@ class AgentManager:
         and attempts to start the agent script.  The actual subprocess spawn
         is a stub — Phase 3 will fill in the concrete ``main.py`` entry-point.
         """
+        manager_config = _manager_resource_config(
+            self._resource_enforcement_explicit
+        )
         admission = prepare_spawn(
             request,
             request_id=getattr(request, "request_id", "") or "",
             source=getattr(request, "source", "") or "",
             default_enforcement=self._resource_enforcement,
+            manager_config=manager_config,
         )
         agent_id = request.agent_id or f"{request.agent_type}-{_short_uuid()}"
 
@@ -118,12 +144,15 @@ class AgentManager:
             status, pid=None, message="", *, launch=None,
             verified=None, degraded=False,
             failure_stage=RuntimeFailureStage.EXECUTION,
+            cpu_max: str = "",
+            memory_max: str = "",
         ):
             response = SpawnResponse(
                 agent_id=agent_id, status=status, pid=pid, message=message)
             runtime = spawn_result_contract(
                 admission, response, launch=launch, verified=verified,
-                degraded=degraded, failure_stage=failure_stage)
+                degraded=degraded, failure_stage=failure_stage,
+                cpu_max=cpu_max, memory_max=memory_max)
             return SpawnResponse(agent_id=agent_id, status=status, pid=pid,
                                  message=message, runtime=runtime)
 
@@ -159,10 +188,14 @@ class AgentManager:
                 config=request.config,
             )
 
-            limits = resource_limits_from_config(request.config)
-            enforcement = resource_enforcement_from_config(
-                request.config, default=self._resource_enforcement
-            )
+            # R1-11a：直接消费 admission 里那一次解析结果，不再二次解析。
+            policy = admission.resource_policy
+            if policy is None:
+                limits = ResourceLimits(**dict(admission.resource.requested or {}))
+                enforcement = admission.resource.enforcement
+            else:
+                limits = policy.limits
+                enforcement = policy.enforcement
             try:
                 await self._resource_controller.set_limits(agent_id, limits)
             except Exception as exc:
@@ -277,6 +310,8 @@ class AgentManager:
 
             record = self._AgentRecord(info=info, process=process)
 
+            cpu_max = ""
+            memory_max = ""
             enforcement_ok: bool | None = None
             enforcement_detail = prepare_detail
             degraded = False
@@ -291,6 +326,8 @@ class AgentManager:
                     if isinstance(result, CgroupApplyResult):
                         enforcement_ok = result.enforced
                         enforcement_detail = result.detail or enforcement_detail
+                        cpu_max = result.cpu_max
+                        memory_max = result.memory_max
                     elif enforcement == "hard":
                         # 旧 controller 只能证明 PID，不能证明内核限额 → hard 拒绝。
                         enforcement_ok = False
@@ -372,6 +409,8 @@ class AgentManager:
             verified=enforcement_ok,
             degraded=degraded,
             failure_stage=result_stage,
+            cpu_max=cpu_max,
+            memory_max=memory_max,
         )
 
     async def stop(self, agent_id: str, timeout: float = 5.0) -> bool:

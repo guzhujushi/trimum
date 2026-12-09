@@ -693,3 +693,54 @@ async def test_three_entry_same_request_same_decision():
         RuntimeEntry.EXEC,
         RuntimeEntry.HTTP_EXECUTE,
     ]
+
+
+def test_resource_decision_uses_unified_policy_parser():
+    admission = ra.prepare_spawn(
+        FakeRequest(config={"resource_limits": {"max_cpu_percent": 0}}),
+        default_enforcement="soft",
+        request_id="req-unified",
+    )
+    assert admission.resource.enforcement == "soft"
+    assert admission.resource.requested["max_cpu_percent"] == 0
+
+
+def test_result_contracts_surface_cgroup_readback_values():
+    spawn_admission = ra.prepare_spawn(
+        FakeRequest(config={"resource_enforcement": "soft"}),
+        request_id="req-readback",
+    )
+    spawn = ra.spawn_result_contract(
+        spawn_admission,
+        FakeResponse(status="completed"),
+        verified=True,
+        cpu_max="25000 100000",
+        memory_max="134217728",
+    )
+    assert spawn.resource.cpu_max == "25000 100000"
+    assert spawn.resource.memory_max == "134217728"
+
+    delegation = ra.delegation_result_contract(
+        ra.prepare_delegation(
+            FakePlan(), resource_config={"resource_enforcement": "soft"}
+        ),
+        FakeDelegationResult(status="completed"),
+        verified=True,
+        cpu_max="50000 100000",
+        memory_max="268435456",
+    )
+    assert delegation.resource.cpu_max == "50000 100000"
+    assert delegation.resource.memory_max == "268435456"
+
+    admission = ra.prepare_execution(
+        _exec_request(), entry=RuntimeEntry.EXEC, request_id="req-exec-rb"
+    )
+    execution = ra.execution_result_contract(
+        admission,
+        ExecuteResponse(status="allowed"),
+        verified=True,
+        cpu_max="100000 100000",
+        memory_max="536870912",
+    )
+    assert execution.resource.cpu_max == "100000 100000"
+    assert execution.resource.memory_max == "536870912"

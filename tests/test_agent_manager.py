@@ -508,3 +508,149 @@ async def test_spawn_hard_failure_uses_resource_stage(tmp_path):
     assert resp.runtime.resource.enforcement == "hard"
     assert resp.runtime.resource.verified is None
     assert resp.runtime.resource.degraded is False
+
+
+# ---------------------------------------------------------------------------
+# R1-11a：硬策略读回值与全局策略上限
+# ---------------------------------------------------------------------------
+
+class ReadbackController(RecordingController):
+    """硬策略控制器：准备/入组都返回 cpu.max / memory.max 实值。"""
+
+    def __init__(self):
+        super().__init__()
+        self.prepared = []
+        self.killed = []
+
+    async def prepare_cgroup(self, agent_id, limits):
+        self.prepared.append((agent_id, limits))
+        return CgroupApplyResult(
+            applied=True,
+            verified=None,
+            limits_verified=True,
+            cpu_max="25000 100000",
+            memory_max="134217728",
+            detail="limits verified before spawn",
+        )
+
+    def preexec_hook(self, agent_id):
+        return lambda: None
+
+    async def apply_cgroup(self, agent_id, pid, limits):
+        self.applied.append((agent_id, pid, limits))
+        return CgroupApplyResult(
+            applied=True,
+            verified=True,
+            limits_verified=True,
+            cpu_max="25000 100000",
+            memory_max="134217728",
+            detail="pid and limits verified after spawn",
+        )
+
+    async def kill_cgroup(self, agent_id):
+        self.killed.append(agent_id)
+        return True
+
+
+@pytest.mark.asyncio
+async def test_spawn_hard_surfaces_kernel_readback_values(tmp_path):
+    write_agent(tmp_path, "demo")
+    controller = ReadbackController()
+    manager = AgentManager(
+        resource_controller=controller,
+        agents_root=str(tmp_path),
+        resource_enforcement="hard",
+    )
+
+    resp = await manager.spawn(SpawnRequest(
+        agent_type="demo",
+        config={"resource_limits": {"max_cpu_percent": 25, "max_memory_mb": 128}},
+    ))
+    try:
+        assert resp.status.value == "running"
+        assert resp.runtime.resource.cpu_max == "25000 100000"
+        assert resp.runtime.resource.memory_max == "134217728"
+        assert resp.runtime.resource.requested["max_cpu_percent"] == 25.0
+        assert resp.runtime.resource.requested["max_memory_mb"] == 128.0
+        assert controller.prepared
+    finally:
+        await manager.stop(resp.agent_id)
+
+
+@pytest.mark.asyncio
+async def test_spawn_request_cannot_loosen_manager_policy(tmp_path, monkeypatch):
+    import trimum_core.agent_manager as am
+
+    monkeypatch.setattr(
+        am,
+        "_manager_resource_config",
+        lambda explicit: {
+            "resource_enforcement": explicit or "soft",
+            "resource_limits": {"max_cpu_percent": 50, "max_memory_mb": 256},
+        },
+    )
+    controller = RecordingController()
+    manager = AgentManager(
+        resource_controller=controller,
+        agents_root=str(tmp_path),
+        resource_enforcement="soft",
+    )
+    resp = await manager.spawn(SpawnRequest(
+        agent_type="demo",
+        config={"resource_limits": {"max_cpu_percent": 90, "max_memory_mb": 1024}},
+    ))
+    assert resp.status.value == "initialized"
+    limits = controller.limits[resp.agent_id]
+    assert limits.max_cpu_percent == 50.0
+    assert limits.max_memory_mb == 256.0
+    assert resp.runtime.resource.requested["max_cpu_percent"] == 50.0
+    assert resp.runtime.resource.requested["max_memory_mb"] == 256.0
+
+
+@pytest.mark.asyncio
+async def test_spawn_reads_manager_config_at_spawn_time(tmp_path, monkeypatch):
+    import trimum_core.agent_manager as am
+
+    state = {"limits": {"max_cpu_percent": 50, "max_memory_mb": 256}}
+    monkeypatch.setattr(
+        am,
+        "_manager_resource_config",
+        lambda explicit: {"resource_limits": dict(state["limits"])},
+    )
+    controller = RecordingController()
+    manager = AgentManager(
+        resource_controller=controller,
+        agents_root=str(tmp_path),
+        resource_enforcement="soft",
+    )
+
+    first = await manager.spawn(SpawnRequest(agent_type="demo"))
+    state["limits"] = {"max_cpu_percent": 10, "max_memory_mb": 64}
+    second = await manager.spawn(SpawnRequest(agent_type="demo"))
+
+    assert controller.limits[first.agent_id].max_cpu_percent == 50.0
+    assert controller.limits[first.agent_id].max_memory_mb == 256.0
+    assert controller.limits[second.agent_id].max_cpu_percent == 10.0
+    assert controller.limits[second.agent_id].max_memory_mb == 64.0
+
+
+@pytest.mark.asyncio
+async def test_spawn_resolves_resource_policy_once(tmp_path, monkeypatch):
+    import trimum_core.runtime_adapter as ra
+
+    calls = []
+    real = ra.resolve_resource_policy
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs.get("source", ""))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(ra, "resolve_resource_policy", spy)
+    manager = AgentManager(
+        resource_controller=RecordingController(),
+        agents_root=str(tmp_path),
+        resource_enforcement="soft",
+    )
+
+    await manager.spawn(SpawnRequest(agent_type="demo"))
+    assert len(calls) == 1

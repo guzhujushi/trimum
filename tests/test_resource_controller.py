@@ -26,6 +26,7 @@ from trimum_core.resource_controller import (
     TokenUsage,
     ResourceUsage,
     ResourceLimits,
+    ResourcePolicy,
     Violation,
     ResourceCheckResult,
     ResourceController,
@@ -38,6 +39,8 @@ from trimum_core.resource_controller import (
     default_resource_enforcement,
     resource_enforcement_from_config,
     resource_limits_from_config,
+    resource_policy_from_config,
+    resolve_resource_policy,
 )
 from trimum_core.live_console import TokenStatusPanel
 from trimum_core.security_rule import SecurityRule
@@ -578,3 +581,217 @@ def test_no_delegation_configured_by_default(monkeypatch):
     monkeypatch.delenv("TRIMUM_DELEGATED_CGROUP_ROOT", raising=False)
     monkeypatch.setattr(runtime_process.Config, "get", lambda *_: None)
     assert runtime_process.delegated_root() is None
+
+
+# ---------------------------------------------------------------------------
+# R1-11a：统一 ResourcePolicy 解析 / 收紧 / cgroup 读回证据
+# ---------------------------------------------------------------------------
+
+def test_resource_policy_defaults():
+    policy = resource_policy_from_config(None)
+    assert policy == ResourcePolicy()
+    assert policy.enforcement == "soft"
+    assert policy.source == "default"
+    assert policy.specified == frozenset()
+    assert policy.limits == ResourceLimits()
+
+
+def test_resource_policy_parses_hard_and_limits():
+    policy = resource_policy_from_config({
+        "resource_enforcement": "hard",
+        "resource_limits": {
+            "max_cpu_percent": 50,
+            "max_memory_mb": 256,
+            "memory_high_bytes": 1234,
+        },
+    })
+    assert policy.enforcement == "hard"
+    assert policy.source == "request"
+    assert policy.limits.max_cpu_percent == 50.0
+    assert policy.limits.max_memory_mb == 256.0
+    assert policy.limits.memory_high_bytes == 1234
+    assert policy.specified == frozenset(
+        {"max_cpu_percent", "max_memory_mb", "memory_high_bytes"}
+    )
+
+
+def test_resource_policy_tightens_and_cannot_loosen():
+    base = ResourcePolicy(
+        limits=ResourceLimits(max_cpu_percent=50, max_memory_mb=256),
+        source="manager",
+        specified=frozenset({"max_cpu_percent", "max_memory_mb"}),
+    )
+    looser = resource_policy_from_config(
+        {"resource_limits": {"max_cpu_percent": 90, "max_memory_mb": 1024}},
+        base=base,
+    )
+    assert looser.limits.max_cpu_percent == 50.0
+    assert looser.limits.max_memory_mb == 256.0
+    assert looser.source == "manager"
+
+    tighter = resource_policy_from_config(
+        {"resource_limits": {"max_cpu_percent": 25, "max_memory_mb": 128}},
+        base=base,
+    )
+    assert tighter.limits.max_cpu_percent == 25.0
+    assert tighter.limits.max_memory_mb == 128.0
+    assert tighter.source == "request"
+
+
+def test_resource_policy_non_positive_sentinel():
+    unlimited = resource_policy_from_config(
+        {"max_cpu_percent": 0, "max_memory_mb": -1}
+    )
+    assert unlimited.limits.max_cpu_percent == 0
+    assert unlimited.limits.max_memory_mb == -1
+
+    base = ResourcePolicy(
+        limits=ResourceLimits(max_cpu_percent=50, max_memory_mb=256),
+        specified=frozenset({"max_cpu_percent", "max_memory_mb"}),
+    )
+    policy = resource_policy_from_config(
+        {"max_cpu_percent": 0, "max_memory_mb": 0}, base=base
+    )
+    assert policy.limits.max_cpu_percent == 50
+    assert policy.limits.max_memory_mb == 256
+
+
+def test_resource_policy_hard_is_sticky():
+    hard = ResourcePolicy(enforcement="hard", source="manager")
+    assert resource_policy_from_config(
+        {"resource_enforcement": "soft"}, base=hard
+    ).enforcement == "hard"
+    assert resource_policy_from_config(
+        {"resource_enforcement": "maybe"}, base=hard
+    ).enforcement == "hard"
+    assert resource_policy_from_config(
+        {"resource_enforcement": "hard"}
+    ).enforcement == "hard"
+
+
+def test_resource_policy_optional_limits_prefer_tighter():
+    base = ResourcePolicy(
+        limits=ResourceLimits(memory_high_bytes=200, pids_max=None),
+        specified=frozenset({"memory_high_bytes"}),
+    )
+    policy = resource_policy_from_config(
+        {"resource_limits": {"memory_high_bytes": 300, "pids_max": 8}},
+        base=base,
+    )
+    assert policy.limits.memory_high_bytes == 200
+    assert policy.limits.pids_max == 8
+    assert policy.specified == frozenset({"memory_high_bytes", "pids_max"})
+
+
+def test_resource_policy_ignores_bad_values():
+    policy = resource_policy_from_config({
+        "resource_limits": {
+            "max_cpu_percent": "oops",
+            "max_memory_mb": True,
+            "memory_high_bytes": "12",
+            "pids_max": -3,
+        },
+    })
+    assert policy.limits == ResourceLimits()
+    assert policy.specified == frozenset()
+
+
+def test_resolve_resource_policy_layers_only_tighten(monkeypatch):
+    monkeypatch.setenv("TRIMUM_RESOURCE_ENFORCEMENT", "soft")
+    policy = resolve_resource_policy(
+        manager_config={
+            "resource_enforcement": "hard",
+            "resource_limits": {"max_cpu_percent": 50, "max_memory_mb": 256},
+        },
+        request_config={
+            "resource_enforcement": "soft",
+            "resource_limits": {"max_cpu_percent": 90, "max_memory_mb": 1024},
+        },
+        parent=ResourcePolicy(
+            enforcement="soft",
+            limits=ResourceLimits(max_cpu_percent=25),
+            source="parent",
+            specified=frozenset({"max_cpu_percent"}),
+        ),
+        explicit=ResourcePolicy(
+            enforcement="soft",
+            limits=ResourceLimits(max_memory_mb=128),
+            source="explicit",
+            specified=frozenset({"max_memory_mb"}),
+        ),
+    )
+    assert policy.enforcement == "hard"
+    assert policy.limits.max_cpu_percent == 25.0
+    assert policy.limits.max_memory_mb == 128.0
+    assert policy.source == "explicit"
+
+
+def test_resolve_resource_policy_env_hard(monkeypatch):
+    monkeypatch.setenv("TRIMUM_RESOURCE_ENFORCEMENT", "hard")
+    policy = resolve_resource_policy(
+        request_config={"resource_enforcement": "soft"}
+    )
+    assert policy.enforcement == "hard"
+    assert policy.source == "env"
+
+
+def test_resolve_resource_policy_bare_hard_layers_label_their_source():
+    parent_hard = resolve_resource_policy(
+        parent=ResourcePolicy(enforcement="hard")
+    )
+    assert parent_hard.enforcement == "hard"
+    assert parent_hard.source == "parent"
+
+    explicit_hard = resolve_resource_policy(
+        explicit=ResourcePolicy(enforcement="hard")
+    )
+    assert explicit_hard.enforcement == "hard"
+    assert explicit_hard.source == "explicit"
+
+    explicit_tighter = ResourcePolicy(
+        limits=ResourceLimits(max_cpu_percent=25),
+        specified=frozenset({"max_cpu_percent"}),
+    )
+    assert resolve_resource_policy(explicit=explicit_tighter).source == "explicit"
+
+
+def test_int_base_cap_keeps_fractional_tighter_limit():
+    int_base = ResourcePolicy(
+        limits=ResourceLimits(max_cpu_percent=50, max_memory_mb=256),
+        specified=frozenset({"max_cpu_percent", "max_memory_mb"}),
+    )
+    policy = resource_policy_from_config(
+        {"max_cpu_percent": 0.5, "max_memory_mb": 0.5}, base=int_base
+    )
+    assert policy.limits.max_cpu_percent == 0.5
+    assert policy.limits.max_memory_mb == 0.5
+
+
+def test_limits_from_config_preserves_explicit_zero():
+    limits = resource_limits_from_config({"max_cpu_percent": 0})
+    assert limits.max_cpu_percent == 0
+    assert limits.max_memory_mb == 512.0
+
+
+@pytest.mark.asyncio
+async def test_prepare_cgroup_reports_kernel_readback_values(tmp_path):
+    controller = CgroupV2Controller(cgroup_root=tmp_path)
+    result = await controller.prepare_cgroup(
+        "agent_rb", ResourceLimits(max_cpu_percent=50, max_memory_mb=128)
+    )
+    assert result.prepared is True
+    assert result.cpu_max == "50000 100000"
+    assert result.memory_max == str(128 * 1024 * 1024)
+
+
+@pytest.mark.asyncio
+async def test_apply_cgroup_preserves_kernel_readback_values(tmp_path):
+    controller = CgroupV2Controller(cgroup_root=tmp_path)
+    result = await controller.apply_cgroup(
+        "agent_rb",
+        os.getpid(),
+        ResourceLimits(max_cpu_percent=50, max_memory_mb=128),
+    )
+    assert result.verified is True
+    assert result.cpu_max == "50000 100000"
+    assert result.memory_max == str(128 * 1024 * 1024)
