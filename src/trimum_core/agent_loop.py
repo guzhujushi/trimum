@@ -20,7 +20,7 @@ import base64
 import json
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
@@ -44,6 +44,8 @@ from .config import Config
 from .context_compactor import CompactionPolicy, ContextCompactor
 from .audit_store import AuditStore
 from .resource_controller import TokenUsageTracker, TokenUsage, PsutilController
+from .runtime_adapter import execute_with_runtime
+from .runtime_contract import RuntimeEntry
 
 log = logging.getLogger("trimum_core.agent_loop")
 
@@ -817,7 +819,7 @@ class AgentLoop:
                 skip_cwd_check=True,
             )
 
-            resp: ExecuteResponse = await self.gateway.execute(req)
+            resp: ExecuteResponse = await execute_with_runtime(self.gateway, req, entry=RuntimeEntry.ASK)
 
             elapsed = int((time.time() - start_ts) * 1000)
 
@@ -837,6 +839,7 @@ class AgentLoop:
                 "name": name,
                 "status": "ok" if step_ok else "error",
                 "gateway_status": resp.status,
+                "runtime": asdict(resp.runtime) if resp.runtime is not None else None,
                 "output": resp.output or resp.error or "",
                 "elapsed_ms": elapsed,
                 "command": command,

@@ -72,6 +72,8 @@ def handler(args: argparse.Namespace) -> int:
 
     from trimum_core.audit_store import AuditStore
     from trimum_core.models import ExecuteRequest, SourceType, ToolType
+    from trimum_core.runtime_adapter import execute_with_runtime
+    from trimum_core.runtime_contract import RuntimeEntry
     from trimum_core.tool_gateway import ToolGateway
 
     request = ExecuteRequest(
@@ -85,7 +87,7 @@ def handler(args: argparse.Namespace) -> int:
     )
 
     gateway = ToolGateway(interactive=False, audit_store=AuditStore())
-    response = asyncio.run(gateway.execute(request))
+    response = asyncio.run(execute_with_runtime(gateway, request, entry=RuntimeEntry.EXEC))
     data = response.model_dump()
     if wants_json(args):
         print_json(data)

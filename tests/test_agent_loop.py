@@ -124,3 +124,33 @@ def test_build_user_content_empty_list():
 
     result = _build_user_content("hello", [])
     assert result == "hello"
+
+@pytest.mark.asyncio
+async def test_execute_step_runtime_contract():
+    from trimum_core.models import Action, ExecuteResponse, RiskLevel
+
+    class FakeConsole:
+        def __getattr__(self, name):
+            def _noop(*args, **kwargs):
+                return True
+
+            return _noop
+
+    class FakeGateway:
+        async def execute(self, request):
+            return ExecuteResponse(status="success", output="hi", exit_code=0)
+
+    class FakeLlmPolicy:
+        async def evaluate(self, *args, **kwargs):
+            return RiskLevel.LOW, Action.AUTO, "fake policy"
+
+    loop = AgentLoop(
+        gateway=FakeGateway(),
+        console=FakeConsole(),
+        llm_policy=FakeLlmPolicy(),
+    )
+    step = await loop._execute_step({"name": "n", "command": "echo hi", "risk": "low"})
+    assert step["runtime"]["entry"] == "ask"
+    assert step["runtime"]["policy"]["source"] == "cli.ask"
+    assert step["runtime"]["status"] == "succeeded"
+    assert step["runtime"]["request_id"]

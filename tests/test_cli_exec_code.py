@@ -276,3 +276,14 @@ def test_render_code_shows_changes_and_verifications(monkeypatch, tmp_path, caps
     assert "test red" in out and "pytest -q" in out
     assert "tests/test_x.py:12 nope" in out
     assert "结论: failed" in out
+
+def test_shell_path_json_runtime_contract(monkeypatch, capsys):
+    captured = {}
+    _fake_gateway_execute(monkeypatch, captured)
+    rc = main(["exec", "echo", "hi", "--json"])
+    out = capsys.readouterr().out
+    data = json.loads(out)
+    assert rc == 0
+    assert data["runtime"]["entry"] == "exec"
+    assert data["runtime"]["policy"]["source"] == "cli.exec"
+    assert data["runtime"]["status"] == "succeeded"
