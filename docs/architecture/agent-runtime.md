@@ -348,6 +348,7 @@ socket 的 start/stop/status/heartbeat 与 workflow 的 input.json/result.json �
 
 - `resource_controller.py`：`ResourceController` 抽象、`CgroupV2Controller`、`PsutilController`、`TokenUsageTracker`。
 - `sandbox_limits.py`：沙箱限额。
+- `ResourcePolicy`（`resource_controller.py`）：所有进程派生入口共用的策略解析与收紧；契约见 [统一资源策略](resource-policy.md)。
 
 状态：🟡 Agent 级预算已实现；Workflow 级预算已裁决 B（独立 WorkflowBudget，待实现）；系统级竞争调度、GPU 预算 ⚪ TBD。
 
@@ -470,6 +471,7 @@ created → queued → dispatching → running → completed
 | 层次 | 作用范围 | 控制方式 | 状态 |
 |---|---|---|---|
 | Agent 级 | 单个 Agent 进程 | cgroup / psutil / 内部计数器 | ✅ |
+| 统一策略 | 所有派生入口 | `ResourcePolicy`（取交集、只收紧） | 🟡 R1-11 设计已冻结，实现分 R1-11a/b/c |
 | Workflow 级 | 一次编排 | 独立 `WorkflowBudget`，复用 `delegation.Budget` 的 tighten 语义 | 🟡 设计已定，待实现 |
 | Tool Call 级 | 单次工具调用 | 超时、输出上限、风险等级 | ✅ |
 | 系统级 | 全机 Agent 竞争 | System Intelligence 反馈调度 | ⚪ |
