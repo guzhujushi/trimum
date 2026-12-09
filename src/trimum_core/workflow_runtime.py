@@ -46,11 +46,14 @@ import uuid
 from collections import deque
 from pathlib import Path
 from typing import Any, Coroutine
+from dataclasses import asdict
 
 from pydantic import BaseModel, Field
 
 from . import workflow_receipts
 from .runtime_process import RuntimeRequest, spawn_local
+from .runtime_adapter import execute_with_runtime
+from .runtime_contract import RuntimeEntry
 from .event_bus import EventBus
 from .paths import trimum_path
 from .codex_launcher import resolve_codex_argv
@@ -998,7 +1001,7 @@ class WorkflowRuntime:
             source_type=self._source_type,
             approval_rules=self._authorize_declared_approval(gateway, wf_id, node, context),
         )
-        response = await gateway.execute(request)
+        response = await execute_with_runtime(gateway, request, entry=RuntimeEntry.WORKFLOW_RUNTIME, workflow_id=wf_id)
 
         status = getattr(response, "status", "") or ""
         exit_code = getattr(response, "exit_code", 0)
@@ -1021,11 +1024,13 @@ class WorkflowRuntime:
                 },
             )
 
+        runtime_contract = getattr(response, "runtime", None)
         return {
             "success": True,
             "command": command,
             "status": status,
             "exit_code": exit_code,
+            "runtime": asdict(runtime_contract) if runtime_contract is not None else None,
             "output": getattr(response, "output", ""),
             "risk": str(getattr(getattr(response, "risk", ""), "value", getattr(response, "risk", ""))),
             "workflow_id": wf_id,

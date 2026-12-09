@@ -785,3 +785,47 @@ class TestCli:
         assert main([
             "workflow", "enable", "demo", "--root", str(self._root(tmp_path)), "--yes",
         ]) == 1
+
+@pytest.mark.asyncio
+async def test_shell_node_reports_runtime_contract():
+    """R1-10c-D：shell 节点经 runtime 适配层后必须回传 runtime 证据。"""
+    gateway = FakeGateway()
+    runtime, _, _ = runtime_with(SIMPLE, gateway)
+    record = await runtime.run_now("demo")
+    assert record.status == "completed"
+    result = record.nodes[0].result
+    contract = result["runtime"]
+    assert contract["entry"] == "workflow.runtime"
+    assert contract["policy"]["source"] == "workflow.runtime"
+    assert contract["status"] == "succeeded"
+    assert contract["request_id"]
+    assert contract["workflow_id"] == "demo"
+    assert result["success"] is True
+    assert result["command"] == "echo hello"
+    assert result["exit_code"] == 0
+    assert gateway.requests[0].args == ["echo hello"]
+    assert gateway.requests[0].source_type is SourceType.WORKFLOW
+
+class _LegacyResponse:
+    """旧式网关返回值：没有 runtime 字段（兼容性回归）。"""
+
+    def __init__(self):
+        self.status = "allowed"
+        self.exit_code = 0
+        self.output = "ok"
+        self.risk = "low"
+
+
+@pytest.mark.asyncio
+async def test_shell_node_tolerates_gateway_response_without_runtime_field():
+    class LegacyGateway:
+        async def execute(self, request):
+            return _LegacyResponse()
+
+    runtime, _, _ = runtime_with(SIMPLE, LegacyGateway())
+    record = await runtime.run_now("demo")
+    assert record.status == "completed"
+    result = record.nodes[0].result
+    assert result["runtime"] is None
+    assert result["success"] is True
+    assert result["command"] == "echo hello"
