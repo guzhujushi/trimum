@@ -29,7 +29,6 @@ from __future__ import annotations
 import asyncio
 import itertools
 import json
-import os
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -37,6 +36,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from .logger import get_logger
+from .resource_controller import ResourceLimits
+from .runtime_process import RuntimeRequest, RuntimeResult, spawn_local
+from .sandbox_exec import SandboxError
 
 try:  # httpx is a declared dependency; the stdio path stays importable without it
     import httpx
@@ -442,6 +444,7 @@ class MCPClient:
         self.name = str(getattr(definition, "name", "") or "")
         self.timeout = float(timeout or getattr(definition, "timeout", 0.0) or DEFAULT_TIMEOUT)
         self._log_dir = Path(log_dir) if log_dir is not None else None
+        self._run: RuntimeResult | None = None
         self._proc: asyncio.subprocess.Process | None = None
         self._http: MCPHttpTransport | None = None
         self._stderr_handle: Any = None
@@ -476,6 +479,10 @@ class MCPClient:
     @property
     def initialized(self) -> bool:
         return self._initialized
+
+    @property
+    def resource_state(self) -> str:
+        return self._run.resource if self._run is not None else ""
 
     @property
     def pid(self) -> int | None:
@@ -532,6 +539,9 @@ class MCPClient:
         if self.alive:
             return
 
+        if self._run is not None:
+            await self.close()
+
         transport = (
             str(getattr(self.definition, "transport", "stdio") or "stdio").strip().lower()
         )
@@ -551,22 +561,23 @@ class MCPClient:
             raise MCPDisconnected(f"MCP server command not found: {command}")
 
         argv = [command, *[str(arg) for arg in (getattr(self.definition, "args", None) or [])]]
-        env = os.environ.copy()
-        for key, value in (getattr(self.definition, "env", None) or {}).items():
-            env[str(key)] = str(value)
-        cwd = str(getattr(self.definition, "cwd", "") or "") or None
-
+        environment = {
+            str(key): str(value)
+            for key, value in (getattr(self.definition, "env", None) or {}).items()
+        }
+        request = RuntimeRequest(
+            source="mcp.stdio", argv=tuple(argv),
+            cwd=str(getattr(self.definition, "cwd", "") or "") or None,
+            environment=environment, limits=getattr(self.definition, "limits", ResourceLimits()),
+        )
         stderr = self._open_stderr()
         try:
-            self._proc = await asyncio.create_subprocess_exec(
-                *argv,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
+            self._run = await spawn_local(
+                request, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=stderr,
-                env=env,
-                cwd=cwd,
             )
-        except OSError as exc:
+            self._proc = self._run.process
+        except (OSError, SandboxError) as exc:
             self._close_stderr()
             raise MCPDisconnected(f"MCP server '{self.name}' failed to start: {exc}") from exc
 
@@ -642,22 +653,9 @@ class MCPClient:
                     proc.stdin.close()
             except (OSError, RuntimeError):
                 pass
-            if proc.returncode is None:
-                try:
-                    proc.terminate()
-                except ProcessLookupError:
-                    pass
-                try:
-                    await asyncio.wait_for(proc.wait(), timeout=5.0)
-                except (asyncio.TimeoutError, ProcessLookupError):
-                    try:
-                        proc.kill()
-                    except ProcessLookupError:
-                        pass
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=5.0)
-                    except (asyncio.TimeoutError, ProcessLookupError):
-                        pass
+            if self._run is not None:
+                await self._run.close()
+                self._run = None
         self._close_stderr()
 
     async def __aenter__(self) -> "MCPClient":

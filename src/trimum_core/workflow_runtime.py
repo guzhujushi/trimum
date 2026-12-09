@@ -40,6 +40,7 @@ import fnmatch
 import json
 import logging
 import os
+import shlex
 import time
 import uuid
 from collections import deque
@@ -48,11 +49,14 @@ from typing import Any, Coroutine
 
 from pydantic import BaseModel, Field
 
+from . import workflow_receipts
+from .runtime_process import RuntimeRequest, spawn_local
 from .event_bus import EventBus
 from .paths import trimum_path
 from .codex_launcher import resolve_codex_argv
 from .models import (
     ExecuteRequest,
+    ExecuteResponse,
     SourceType,
     SystemEvent,
     ToolType,
@@ -549,7 +553,21 @@ class WorkflowRuntime:
                 TRMErrorCode.WORKFLOW_VALIDATION_FAILED,
                 message=f"unknown workflow: {workflow_id}",
             )
-        return await self._run_definition(
+        request_id = (context or {}).get("request_id")
+        receipts = self._runs_path.with_suffix(".receipts.sqlite3")
+        if request_id is not None:
+            if not isinstance(request_id, str) or not request_id.strip():
+                raise ValueError("request_id must be a nonempty string")
+            parameters = {
+                "workflow": registered.workflow.model_dump(mode="json"),
+                "context": context, "agent_id": self._agent_id,
+                "source_type": self._source_type.value,
+            }
+            previous = await asyncio.to_thread(workflow_receipts.claim, receipts, request_id, parameters)
+            if previous is not None:
+                return WorkflowRunRecord.model_validate_json(previous)
+
+        record = await self._run_definition(
             registered,
             registered.workflow.to_workflow_definition(),
             step_index=-1,
@@ -558,6 +576,9 @@ class WorkflowRuntime:
             trigger_event="",
             context=context,
         )
+        if request_id is not None:
+            await asyncio.to_thread(workflow_receipts.settle, receipts, request_id, record.model_dump_json())
+        return record
 
     async def wait_for_runs(
         self,
@@ -1022,8 +1043,7 @@ class WorkflowRuntime:
         一律拒（G-3：事件自动触发不派 codex 窗口）；② 命令行经 ``resolve_codex_argv``
         解析（env > 配置 > 默认，决策 24）；③ 非零退出/超时抛 ``TOOL_EXECUTION_FAILED``。
 
-        **不走 ToolGateway**：workflow YAML 由人书写、``trm workflow run`` 由人输入，
-        与人类终端命令同口径（决策 18）；事件触发那条路已被上面的闸门挡住。
+        人工激活后由 ToolGateway 审批同一组参数，再由本地后端按 argv 启动。
         """
         triggered_by = str(context.get("triggered_by") or "")
         if triggered_by != "manual":
@@ -1043,52 +1063,58 @@ class WorkflowRuntime:
             )
 
         argv = resolve_codex_argv(prompt)
-        env = {**os.environ}
-        env["TRIMUM_WORKFLOW_ID"] = str(wf_id)
-        env["TRIMUM_WORKFLOW_NODE"] = str(node.id)
-        cwd = node.config.get("cwd") or None
-        timeout = float(node.timeout_seconds or 30.0)
-
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            cwd=str(cwd) if cwd else None,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            env=env,
+        request = RuntimeRequest(
+            source="workflow.codex",
+            argv=tuple(argv),
+            cwd=node.config.get("cwd") or None,
+            environment={"TRIMUM_WORKFLOW_ID": str(wf_id), "TRIMUM_WORKFLOW_NODE": str(node.id)},
         )
-        try:
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            raise TrimumError(
-                TRMErrorCode.TOOL_EXECUTION_FAILED,
-                message=f"codex node '{node.id}' timed out after {timeout}s",
-                context={"command": argv[0], "timeout_seconds": timeout},
+        timeout = float(node.timeout_seconds or 30.0)
+        gateway = self._ensure_gateway()
+        authorization = ExecuteRequest(
+            tool=ToolType.SHELL, args=[shlex.join(argv)], agent_id=self._agent_id,
+            source_type=self._source_type, cwd=request.cwd, timeout_seconds=timeout,
+            approval_rules=self._authorize_declared_approval(gateway, wf_id, node, context),
+        )
+        evidence = {}
+
+        async def dispatch(authorized: ExecuteRequest) -> ExecuteResponse:
+            run = await spawn_local(
+                request, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            try:
+                stdout, _ = await asyncio.wait_for(run.process.communicate(), timeout=timeout)
+            except asyncio.TimeoutError:
+                return ExecuteResponse(error=f"codex node timed out after {timeout}s", exit_code=1)
+            finally:
+                await run.close()
+                authorized.sandbox, authorized.seccomp = run.sandbox, run.seccomp
+                evidence.update(request_id=run.request_id, resource=run.resource,
+                                oom_kills=run.oom_kills, memory_high_events=run.high_events)
+            return ExecuteResponse(
+                output=(stdout or b"").decode("utf-8", errors="replace"),
+                exit_code=run.process.returncode, sandbox=run.sandbox, seccomp=run.seccomp,
             )
 
-        output = (stdout or b"").decode("utf-8", errors="replace")
-        exit_code = int(proc.returncode or 0)
-        if exit_code != 0:
+        response = await gateway.execute(authorization, local_dispatch=dispatch)
+        if response.status not in {"allowed", "confirmed"} or response.exit_code != 0:
             raise TrimumError(
                 TRMErrorCode.TOOL_EXECUTION_FAILED,
-                message=(
-                    f"codex node '{node.id}' failed (exit={exit_code}) "
-                    f"{_clip(output, 400)}"
-                ).strip(),
-                context={
-                    "command": argv[0],
-                    "exit_code": exit_code,
-                    "output": _clip(output, 400),
-                },
+                message=f"codex node '{node.id}' failed (exit={response.exit_code}) "
+                        f"{_clip(response.error or response.output or response.reason, 400)}",
+                context={"command": argv[0], **evidence},
             )
 
         return {
             "success": True,
             "agent_type": "codex",
+            **evidence,
+            "sandbox": response.sandbox,
+            "seccomp": response.seccomp,
             "command": argv[0],
-            "exit_code": exit_code,
-            "output": _clip(output, 4000),
+            "exit_code": response.exit_code,
+            "output": _clip(response.output, 4000),
             "workflow_id": wf_id,
         }
 

@@ -10,6 +10,7 @@
 | `agent-runtime.md` | Plan Agent、Runtime Kernel、执行模型、资源层次、安全治理、当前模块与 TBD。 |
 | `system-intelligence.md` | eBPF 观测/执行、工作负载分析、策略仓库、策略引擎、验证、受控控制器、当前实现边界。 |
 | `code-reuse.md` | 外部项目复用矩阵、许可证边界、Linux 7.0 前置检查与分阶段落地。 |
+| [统一实施计划](unified-reuse-plan.md) | 架构 C 的选型、六个固定上游的复用对象、U0–U10 依赖、验收与回退。 |
 
 ## 状态记号
 

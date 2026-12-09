@@ -40,6 +40,8 @@ class ResourceUsage:
     io_write_bytes: int = 0
     file_writes_1m: int = 0
     network_requests_1m: int = 0
+    memory_events: dict[str, int] | None = None
+    memory_pressure_some_usec: int | None = None
 
 
 @dataclass
@@ -57,6 +59,9 @@ class ResourceLimits:
     max_memory_mb: float = 512.0
     max_file_writes_per_minute: int = 60
     max_network_requests_per_minute: int = 30
+    memory_high_bytes: int | None = None
+    swap_max_bytes: int | None = None
+    pids_max: int | None = None
 
 
 @dataclass
@@ -528,6 +533,20 @@ class CgroupV2Controller(ResourceController):
         self._network_requests = _SlidingWindowCounter(window_seconds=60.0)
         self._last_cpu: dict[str, tuple[float, int]] = {}
 
+    def reserve_run(self, run_id: str) -> Path:
+        """Reserve an exclusive leaf under an operator-delegated trimum subtree."""
+        parent = self._trimum_root.resolve(strict=True)
+        mount = Path("/sys/fs/cgroup")
+        if not parent.is_relative_to(mount) or parent.stat().st_dev != mount.stat().st_dev:
+            raise ValueError("delegated subtree must be on the cgroup v2 filesystem")
+        if not {"memory", "cpu"} <= set((parent / "cgroup.subtree_control").read_text().split()):
+            raise ValueError("enable cpu and memory in the delegated subtree first")
+        if not run_id or Path(run_id).name != run_id or run_id in {".", ".."}:
+            raise ValueError("invalid run identifier")
+        leaf = parent / run_id
+        leaf.mkdir()
+        return leaf
+
     def _agent_dir(self, agent_id: str) -> Path:
         return self._trimum_root / agent_id
 
@@ -561,6 +580,22 @@ class CgroupV2Controller(ResourceController):
         io_stat = self._read_text(agent_id, "io.stat")
         if io_stat is not None:
             usage.io_read_bytes, usage.io_write_bytes = _parse_io_stat(io_stat)
+
+        events = self._read_text(agent_id, "memory.events")
+        counters = {}
+        for line in (events or "").splitlines():
+            fields = line.split()
+            if len(fields) == 2 and fields[1].isascii() and fields[1].isdecimal():
+                counters[fields[0]] = int(fields[1])
+        usage.memory_events = counters or None
+        pressure = self._read_text(agent_id, "memory.pressure")
+        for line in (pressure or "").splitlines():
+            fields = line.split()
+            if fields[:1] == ["some"]:
+                for item in fields[1:]:
+                    key, _, value = item.partition("=")
+                    if key == "total" and value.isascii() and value.isdecimal():
+                        usage.memory_pressure_some_usec = int(value)
 
         return usage
 
@@ -643,11 +678,21 @@ class CgroupV2Controller(ResourceController):
 
         expected_cpu = _format_cpu_max(limits.max_cpu_percent)
         expected_memory = _format_memory_max(limits.max_memory_mb)
+        controls = {"cpu.max": expected_cpu, "memory.max": expected_memory}
+        for name, value in (
+            ("memory.high", limits.memory_high_bytes),
+            ("memory.swap.max", limits.swap_max_bytes),
+            ("pids.max", limits.pids_max),
+        ):
+            if value is not None:
+                if type(value) is not int or value < 0:
+                    return CgroupApplyResult(False, detail=f"invalid {name} limit")
+                controls[name] = str(value)
         try:
             agent_dir = self._agent_dir(agent_id)
             agent_dir.mkdir(parents=True, exist_ok=True)
-            (agent_dir / "cpu.max").write_text(expected_cpu, encoding="utf-8")
-            (agent_dir / "memory.max").write_text(expected_memory, encoding="utf-8")
+            for name, expected in controls.items():
+                (agent_dir / name).write_text(expected, encoding="utf-8")
         except (OSError, ValueError) as exc:
             detail = f"{type(exc).__name__}: {exc}"
             log.warning("prepare_cgroup failed for %s", agent_id, exc_info=True)
@@ -658,19 +703,11 @@ class CgroupV2Controller(ResourceController):
                 detail=detail,
             )
 
-        actual_cpu = self._read_text(agent_id, "cpu.max")
-        actual_memory = self._read_text(agent_id, "memory.max")
-        mismatches: list[str] = []
-        if actual_cpu is None:
-            mismatches.append("cpu.max unreadable")
-        elif actual_cpu != expected_cpu:
-            mismatches.append(f"cpu.max={actual_cpu!r} expected {expected_cpu!r}")
-        if actual_memory is None:
-            mismatches.append("memory.max unreadable")
-        elif actual_memory != expected_memory:
-            mismatches.append(
-                f"memory.max={actual_memory!r} expected {expected_memory!r}"
-            )
+        mismatches = []
+        for name, expected in controls.items():
+            actual = self._read_text(agent_id, name)
+            if actual != expected:
+                mismatches.append(f"{name}={actual!r} expected {expected!r}")
         if mismatches:
             return CgroupApplyResult(
                 applied=True,
@@ -683,8 +720,7 @@ class CgroupV2Controller(ResourceController):
             verified=None,
             limits_verified=True,
             detail=(
-                f"limits verified (cpu.max={actual_cpu!r}, "
-                f"memory.max={actual_memory!r})"
+                f"limits verified ({controls})"
             ),
         )
 
@@ -901,6 +937,7 @@ def resource_limits_from_config(config: dict[str, Any] | None) -> ResourceLimits
             "max_memory_mb",
             "max_file_writes_per_minute",
             "max_network_requests_per_minute",
+            "memory_high_bytes", "swap_max_bytes", "pids_max",
         ):
             if key in config:
                 mapping[key] = config[key]
@@ -914,6 +951,9 @@ def resource_limits_from_config(config: dict[str, Any] | None) -> ResourceLimits
             return default
 
     return ResourceLimits(
+        memory_high_bytes=mapping.get("memory_high_bytes"),
+        swap_max_bytes=mapping.get("swap_max_bytes"),
+        pids_max=mapping.get("pids_max"),
         max_cpu_percent=_number(mapping.get("max_cpu_percent"), ResourceLimits().max_cpu_percent),
         max_memory_mb=_number(mapping.get("max_memory_mb"), ResourceLimits().max_memory_mb),
         max_file_writes_per_minute=_number(

@@ -450,3 +450,31 @@ class TestCgroupLimitContract:
         child.wait(timeout=10)
 
         assert procs.read_text(encoding="utf-8") == str(child.pid)
+
+
+@pytest.mark.asyncio
+async def test_memory_pressure_events_and_optional_limits(tmp_path):
+    ctrl = CgroupV2Controller(tmp_path)
+    empty = await ctrl.get_usage("run")
+    assert empty.memory_pressure_some_usec is None
+    assert empty.memory_events is None
+    limits = resource_limits_from_config({"resource_limits": {
+        "memory_high_bytes": 4194304, "swap_max_bytes": 0, "pids_max": 12,
+    }})
+    assert (await ctrl.prepare_cgroup("run", limits)).prepared
+    leaf = tmp_path / "trimum" / "run"
+    assert (leaf / "memory.high").read_text() == "4194304"
+    assert (leaf / "memory.swap.max").read_text() == "0"
+    assert (leaf / "pids.max").read_text() == "12"
+    (leaf / "memory.events").write_text("oom_kill 0\nhigh 3\ncorrupt -1\n")
+    (leaf / "memory.pressure").write_text("full total=99\nsome avg10=0.00 total=0\n")
+    usage = await ctrl.get_usage("run")
+    assert usage.memory_pressure_some_usec == 0
+    assert usage.memory_events == {"oom_kill": 0, "high": 3}
+
+
+def test_no_delegation_configured_by_default(monkeypatch):
+    from trimum_core import runtime_process
+    monkeypatch.delenv("TRIMUM_DELEGATED_CGROUP_ROOT", raising=False)
+    monkeypatch.setattr(runtime_process.Config, "get", lambda *_: None)
+    assert runtime_process.delegated_root() is None

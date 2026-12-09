@@ -543,6 +543,9 @@ class MCPServerPool:
 
     async def _bind_cgroup(self, definition: MCPServerDefinition, client: Any) -> None:
         """Put a freshly started stdio child under the resource controller."""
+        if getattr(client, "resource_state", "") == "cgroup-v2":
+            self._cgroup_state[definition.name] = "cgroup-v2"
+            return
         pid = getattr(client, "pid", None)
         apply_cgroup = getattr(self._cgroup, "apply_cgroup", None)
         if self._cgroup is None or not pid or not callable(apply_cgroup):

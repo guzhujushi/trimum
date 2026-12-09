@@ -544,7 +544,12 @@ class ToolGateway:
             return " ".join(request.args).strip()
         return str(request.args).strip() if request.args else ""
 
-    async def execute(self, request: ExecuteRequest) -> ExecuteResponse:
+    async def execute(
+        self,
+        request: ExecuteRequest,
+        *,
+        local_dispatch: Callable[[ExecuteRequest], Awaitable[ExecuteResponse]] | None = None,
+    ) -> ExecuteResponse:
         """Execute a tool command with four-layer security check.
 
         Layer 0: cwd Jail — 验证工作目录在允许范围内.
@@ -926,7 +931,7 @@ class ToolGateway:
         # ------------------------------------------------------------------
         # File-based tool execution (優先走 main.py)
         # ------------------------------------------------------------------
-        if tool_def:
+        if tool_def and local_dispatch is None:
             file_executor = self.tools.get_executor(tool_def.name)
             if file_executor:
                 try:
@@ -962,7 +967,8 @@ class ToolGateway:
         )
 
         # Dispatch to the appropriate tool dispatcher
-        result = await self.dispatchers.dispatch(request)
+        dispatch = local_dispatch or self.dispatchers.dispatch
+        result = await dispatch(request)
 
         # Merge policy decisions into the dispatcher's response
         result.execution_id = result.execution_id or execution_id

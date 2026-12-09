@@ -181,3 +181,43 @@ async def test_codex_node_failure_paths(tmp_path, monkeypatch):
     record2 = await runtime2.run_now("wf-codex")
     assert record2.status == "failed", record2.status
     assert "instruction" in record2.nodes[0].error
+
+
+@pytest.mark.asyncio
+async def test_manual_request_receipt_survives_restart(tmp_path, monkeypatch):
+    marker = tmp_path / "calls"
+    monkeypatch.setenv(CODEX_CMD_ENV, _fake_codex(
+        tmp_path, f"with open({str(marker)!r}, 'a') as f: f.write('x')"
+    ))
+    context = {"request_id": "check-1"}
+    first = await _codex_wf(tmp_path, "codex", "go").run_now("wf-codex", context=context)
+    assert first.ok
+    second = await _codex_wf(tmp_path, "codex", "go").run_now("wf-codex", context=context)
+    assert first == second
+    with pytest.raises(ValueError, match="different"):
+        await _codex_wf(tmp_path, "codex", "changed").run_now("wf-codex", context=context)
+    assert marker.read_text() == "x"
+
+
+@pytest.mark.asyncio
+async def test_codex_does_not_inherit_daemon_secret(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRIMUM_TEST_SECRET", "should-stay-in-parent")
+    monkeypatch.setenv(CODEX_CMD_ENV, _fake_codex(
+        tmp_path, "import os; print(os.environ.get('TRIMUM_TEST_SECRET', 'absent'))"
+    ))
+    first = await _codex_wf(tmp_path, "codex", "go").run_now("wf-codex")
+    assert first.ok
+    assert first.nodes[0].result["output"].strip() == "absent"
+
+
+@pytest.mark.asyncio
+async def test_codex_hard_failure_precedes_spawn(tmp_path, monkeypatch):
+    marker = tmp_path / "started"
+    monkeypatch.setenv("TRIMUM_RESOURCE_ENFORCEMENT", "hard")
+    monkeypatch.setenv("TRIMUM_DELEGATED_CGROUP_ROOT", str(tmp_path))
+    monkeypatch.setenv(CODEX_CMD_ENV, _fake_codex(
+        tmp_path, f"open({str(marker)!r}, 'w').close()"
+    ))
+    record = await _codex_wf(tmp_path, "codex", "go").run_now("wf-codex")
+    assert not record.ok
+    assert not marker.exists()
