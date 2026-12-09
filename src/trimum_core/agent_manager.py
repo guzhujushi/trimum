@@ -26,6 +26,8 @@ from .resource_controller import (
     resource_enforcement_from_config,
     resource_limits_from_config,
 )
+from .runtime_adapter import prepare_spawn, spawn_result_contract
+from .runtime_contract import RuntimeFailureStage
 
 log = get_logger("trimum_core.agent_manager")
 
@@ -104,7 +106,26 @@ class AgentManager:
         and attempts to start the agent script.  The actual subprocess spawn
         is a stub — Phase 3 will fill in the concrete ``main.py`` entry-point.
         """
+        admission = prepare_spawn(
+            request,
+            request_id=getattr(request, "request_id", "") or "",
+            source=getattr(request, "source", "") or "",
+            default_enforcement=self._resource_enforcement,
+        )
         agent_id = request.agent_id or f"{request.agent_type}-{_short_uuid()}"
+
+        def _respond(
+            status, pid=None, message="", *, launch=None,
+            verified=None, degraded=False,
+            failure_stage=RuntimeFailureStage.EXECUTION,
+        ):
+            response = SpawnResponse(
+                agent_id=agent_id, status=status, pid=pid, message=message)
+            runtime = spawn_result_contract(
+                admission, response, launch=launch, verified=verified,
+                degraded=degraded, failure_stage=failure_stage)
+            return SpawnResponse(agent_id=agent_id, status=status, pid=pid,
+                                 message=message, runtime=runtime)
 
         async with self._lock:
             if len(self._agents) >= self._max_agents:
@@ -112,11 +133,11 @@ class AgentManager:
                     "agent_manager.spawn.limit_reached",
                     max_agents=self._max_agents,
                 )
-                return SpawnResponse(
-                    agent_id=agent_id,
-                    status=AgentStatus.FAILED,
-                    pid=None,
-                    message=f"Agent limit reached ({self._max_agents})",
+                return _respond(
+                    AgentStatus.FAILED,
+                    None,
+                    f"Agent limit reached ({self._max_agents})",
+                    failure_stage=RuntimeFailureStage.RESOURCE,
                 )
 
             if agent_id in self._agents:
@@ -124,11 +145,11 @@ class AgentManager:
                     "agent_manager.spawn.duplicate_id",
                     agent_id=agent_id,
                 )
-                return SpawnResponse(
-                    agent_id=agent_id,
-                    status=AgentStatus.FAILED,
-                    pid=None,
-                    message=f"Agent '{agent_id}' already exists",
+                return _respond(
+                    AgentStatus.FAILED,
+                    None,
+                    f"Agent '{agent_id}' already exists",
+                    failure_stage=RuntimeFailureStage.REQUEST,
                 )
 
             info = AgentInfo(
@@ -152,14 +173,14 @@ class AgentManager:
                         agent_id=agent_id,
                         detail=detail,
                     )
-                    return SpawnResponse(
-                        agent_id=agent_id,
-                        status=AgentStatus.FAILED,
-                        pid=None,
-                        message=(
+                    return _respond(
+                        AgentStatus.FAILED,
+                        None,
+                        (
                             "resource enforcement required but the policy could "
                             f"not be recorded: {detail}"
                         ),
+                        failure_stage=RuntimeFailureStage.RESOURCE,
                     )
                 log.warning(
                     "agent_manager.spawn.resource_policy_not_recorded",
@@ -219,14 +240,14 @@ class AgentManager:
                         agent_id=agent_id,
                         detail=detail,
                     )
-                    return SpawnResponse(
-                        agent_id=agent_id,
-                        status=AgentStatus.FAILED,
-                        pid=None,
-                        message=(
+                    return _respond(
+                        AgentStatus.FAILED,
+                        None,
+                        (
                             "resource enforcement required but not prepared "
                             f"before launch: {detail}"
                         ),
+                        failure_stage=RuntimeFailureStage.RESOURCE,
                     )
 
             # 真实 spawn：脚本存在才起进程（未安装脚本 → 仅登记，保持旧语义）
@@ -258,6 +279,8 @@ class AgentManager:
 
             enforcement_ok: bool | None = None
             enforcement_detail = prepare_detail
+            degraded = False
+            result_stage = RuntimeFailureStage.EXECUTION
             if pid is not None and info.status == AgentStatus.RUNNING:
                 try:
                     # 进程已在 preexec 里入组（若可用）；这里再次写 PID 并读回
@@ -303,6 +326,7 @@ class AgentManager:
                     message = (
                         "resource enforcement required but not verified: " + detail
                     )
+                    result_stage = RuntimeFailureStage.RESOURCE
                     log.error(
                         "agent_manager.spawn.resource_enforcement_required",
                         agent_id=agent_id,
@@ -311,6 +335,7 @@ class AgentManager:
                     )
                 else:
                     message = f"{message} (resource limits degraded: {detail})"
+                    degraded = True
                     log.warning(
                         "agent_manager.spawn.resource_limits_degraded",
                         agent_id=agent_id,
@@ -327,6 +352,7 @@ class AgentManager:
                     f"{message} (resource limits applied after spawn; "
                     f"no pre-exec guarantee: {prepare_detail})"
                 )
+                degraded = True
 
             self._agents[agent_id] = record
 
@@ -338,11 +364,14 @@ class AgentManager:
             status=info.status.value,
         )
 
-        return SpawnResponse(
-            agent_id=agent_id,
-            status=info.status,
-            pid=pid,
-            message=message,
+        return _respond(
+            info.status,
+            pid,
+            message,
+            launch=launch,
+            verified=enforcement_ok,
+            degraded=degraded,
+            failure_stage=result_stage,
         )
 
     async def stop(self, agent_id: str, timeout: float = 5.0) -> bool:

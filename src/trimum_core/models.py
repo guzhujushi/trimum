@@ -7,6 +7,8 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
+from .runtime_contract import RuntimeResultContract
+
 
 
 class TRMErrorCode(str, Enum):
@@ -495,6 +497,8 @@ class SpawnRequest(BaseModel):
     agent_type: str
     agent_id: Optional[str] = None
     config: dict[str, Any] = Field(default_factory=dict)
+    request_id: Optional[str] = None
+    source: Optional[str] = None
 
 
 class SpawnResponse(BaseModel):
@@ -504,6 +508,7 @@ class SpawnResponse(BaseModel):
     status: AgentStatus
     pid: Optional[int] = None
     message: str = ""
+    runtime: Optional[RuntimeResultContract] = None
 
 
 class EventSeverity(str, Enum):

@@ -237,3 +237,274 @@ def _pid_alive(pid: int) -> bool:
     import psutil
 
     return psutil.pid_exists(pid)
+
+
+# ---------------------------------------------------------------------------
+# R1-10b 第二片：spawn 接线 —— 经 runtime_adapter 附带统一 runtime 证据
+# （以下全部为新增用例；上方现有 6 个用例与辅助类原样保留。）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_spawn_exposes_runtime_contract_evidence(tmp_path):
+    """接线：响应附带统一 runtime 证据，旧字段与准入判定不变。
+
+    brief 原要求 ``runtime.error == ""``，但冻结真源
+    runtime_adapter.spawn_result_contract 恒为 ``error = response.message``；
+    此处按真源断言（error == 旧 message），待人工确认。
+    """
+    import json
+
+    controller = RecordingController()
+    manager = AgentManager(
+        resource_controller=controller,
+        agents_root=str(tmp_path),
+        resource_enforcement="soft",
+    )
+
+    resp = await manager.spawn(SpawnRequest(
+        agent_type="demo",
+        config={"resource_limits": {"max_memory_mb": 128, "max_cpu_percent": 25}},
+    ))
+
+    assert resp.runtime is not None
+    assert resp.runtime.entry == "agent_manager.spawn"
+    assert resp.runtime.request_id
+    assert resp.runtime.policy.outcome.value == "allow"
+    assert resp.runtime.policy.source == "agent_manager.spawn"
+    assert resp.runtime.resource.enforcement == "soft"
+    assert resp.runtime.resource.requested["max_memory_mb"] == 128.0
+    assert resp.runtime.resource.requested["max_cpu_percent"] == 25.0
+    assert resp.runtime.resource.verified is None
+    assert resp.runtime.resource.degraded is False
+    assert resp.runtime.status.value == "running"
+    # 冻结契约：error 承载旧 message（与 brief 的 "" 冲突，见 docstring）。
+    assert resp.runtime.error == resp.message
+    # IPC/HTTP 走 model_dump() 后 JSON 编码，str Enum 必须可序列化。
+    assert json.dumps(resp.model_dump())
+    assert (
+        resp.model_dump(mode="json")["runtime"]["policy"]["outcome"] == "allow"
+    )
+
+
+@pytest.mark.asyncio
+async def test_spawn_legacy_fields_are_byte_for_byte_compatible(tmp_path):
+    """旧调用方视角：SpawnResponse 前 4 字段与 model_dump(exclude) 形状不变。"""
+    from trimum_core.models import SpawnResponse
+
+    controller = RecordingController()
+    manager = AgentManager(
+        resource_controller=controller,
+        agents_root=str(tmp_path),
+        resource_enforcement="soft",
+    )
+
+    resp = await manager.spawn(SpawnRequest(agent_type="demo"))
+
+    assert list(SpawnResponse.model_fields)[:4] == [
+        "agent_id",
+        "status",
+        "pid",
+        "message",
+    ]
+    assert resp.model_dump(exclude={"runtime"}) == {
+        "agent_id": resp.agent_id,
+        "status": "initialized",
+        "pid": None,
+        "message": (
+            f"Agent '{resp.agent_id}' registered "
+            "(no agent script installed for type 'demo')"
+        ),
+    }
+
+
+@pytest.mark.asyncio
+async def test_spawn_forwards_request_id_and_source(tmp_path):
+    """请求上的 request_id / source 经适配层原样进入证据。"""
+    controller = RecordingController()
+    manager = AgentManager(
+        resource_controller=controller,
+        agents_root=str(tmp_path),
+        resource_enforcement="soft",
+    )
+
+    resp = await manager.spawn(SpawnRequest(
+        agent_type="demo",
+        request_id="req-1",
+        source="cli",
+    ))
+
+    assert resp.runtime.request_id == "req-1"
+    # 冻结 RuntimeResultContract 不内嵌完整请求契约（无 .request 属性，
+    # 只有 request_id）；source 的流向经 policy.source 观察
+    # （brief 的 runtime.request.source 在冻结 schema 上不存在）。
+    assert resp.runtime.policy.source == "cli"
+
+
+@pytest.mark.asyncio
+async def test_spawn_default_enforcement_comes_from_manager(tmp_path):
+    """default_enforcement 真接上 manager 的 resource_enforcement。"""
+    controller = RecordingController()
+    manager = AgentManager(
+        resource_controller=controller,
+        agents_root=str(tmp_path),
+        resource_enforcement="hard",
+    )
+
+    resp = await manager.spawn(SpawnRequest(agent_type="demo"))
+
+    assert resp.status.value == "initialized"
+    assert resp.runtime.resource.enforcement == "hard"
+
+
+@pytest.mark.asyncio
+async def test_spawn_uses_adapter_admission(tmp_path, monkeypatch):
+    """monkeypatch 模块级 prepare_spawn：证据来自适配层而非自造。"""
+    import dataclasses
+
+    from trimum_core import agent_manager
+    from trimum_core.runtime_adapter import prepare_spawn as real_prepare_spawn
+
+    def fake_prepare_spawn(request, **kwargs):
+        admission = real_prepare_spawn(request, **kwargs)
+        return dataclasses.replace(
+            admission,
+            request=dataclasses.replace(
+                admission.request, request_id="sentinel-req"
+            ),
+        )
+
+    monkeypatch.setattr(agent_manager, "prepare_spawn", fake_prepare_spawn)
+
+    controller = RecordingController()
+    manager = AgentManager(
+        resource_controller=controller,
+        agents_root=str(tmp_path),
+        resource_enforcement="soft",
+    )
+
+    resp = await manager.spawn(SpawnRequest(agent_type="demo"))
+
+    assert resp.runtime.request_id == "sentinel-req"
+
+
+@pytest.mark.asyncio
+async def test_spawn_runtime_sandbox_evidence_from_launch(tmp_path, monkeypatch):
+    """sandbox / seccomp 证据取自 launch 返回体。"""
+    from types import SimpleNamespace
+
+    from trimum_core import agent_manager
+
+    script = write_agent(tmp_path, "demo")
+
+    async def fake_launch_agent(agent_id, agent_type, **kwargs):
+        return SimpleNamespace(
+            process=None,
+            pid=None,
+            script=script,
+            error=None,
+            sandbox="landlock",
+            seccomp="strict",
+        )
+
+    monkeypatch.setattr(agent_manager, "launch_agent", fake_launch_agent)
+
+    controller = RecordingController()
+    manager = AgentManager(
+        resource_controller=controller,
+        agents_root=str(tmp_path),
+        resource_enforcement="soft",
+    )
+
+    resp = await manager.spawn(SpawnRequest(agent_type="demo"))
+
+    assert resp.runtime.sandbox.sandbox == "landlock"
+    assert resp.runtime.sandbox.seccomp == "strict"
+    assert resp.runtime.sandbox.enforcing is True
+    assert resp.runtime.status.value == "running"
+
+
+@pytest.mark.asyncio
+async def test_spawn_limit_and_duplicate_use_request_stage(tmp_path):
+    """容量 / 重复拒绝分别落 resource / request 阶段，旧字段不变。"""
+    controller = RecordingController()
+    manager = AgentManager(
+        max_agents=1,
+        resource_controller=controller,
+        agents_root=str(tmp_path),
+        resource_enforcement="soft",
+    )
+
+    first = await manager.spawn(SpawnRequest(agent_type="demo"))
+    assert first.status.value == "initialized"
+    second = await manager.spawn(SpawnRequest(agent_type="demo"))
+
+    assert second.status.value == "failed"
+    assert "Agent limit reached (1)" in second.message
+    assert second.runtime.failure_stage.value == "resource"
+    assert second.runtime.resource.verified is None
+
+    other = AgentManager(
+        resource_controller=RecordingController(),
+        agents_root=str(tmp_path),
+        resource_enforcement="soft",
+    )
+    dup_first = await other.spawn(
+        SpawnRequest(agent_type="demo", agent_id="dup-agent")
+    )
+    dup_second = await other.spawn(
+        SpawnRequest(agent_type="demo", agent_id="dup-agent")
+    )
+
+    assert dup_first.status.value == "initialized"
+    assert dup_second.status.value == "failed"
+    assert "already exists" in dup_second.message
+    assert dup_second.runtime.failure_stage.value == "request"
+
+
+@pytest.mark.asyncio
+async def test_spawn_soft_degradation_is_marked_degraded(tmp_path):
+    """soft 降级分支：旧字段不变，证据带 degraded / verified。"""
+    write_agent(tmp_path, "demo")
+    controller = UnenforcedController()
+    manager = AgentManager(
+        resource_controller=controller,
+        agents_root=str(tmp_path),
+        resource_enforcement="soft",
+    )
+
+    resp = await manager.spawn(SpawnRequest(agent_type="demo"))
+
+    try:
+        assert resp.status.value == "running"
+        assert "resource limits degraded" in resp.message
+        assert resp.runtime.status.value == "running"
+        assert resp.runtime.resource.degraded is True
+        assert resp.runtime.resource.verified is False
+        assert resp.runtime.failure_class.value == "none"
+    finally:
+        await manager.stop(resp.agent_id)
+
+
+@pytest.mark.asyncio
+async def test_spawn_hard_failure_uses_resource_stage(tmp_path):
+    """hard 准备失败：拒绝理由不变，证据落 resource 阶段。"""
+    write_agent(tmp_path, "demo")
+    controller = UnenforcedController()
+    manager = AgentManager(
+        resource_controller=controller,
+        agents_root=str(tmp_path),
+        resource_enforcement="hard",
+    )
+
+    resp = await manager.spawn(SpawnRequest(agent_type="demo"))
+
+    assert resp.status.value == "failed"
+    assert "resource enforcement required" in resp.message
+    assert resp.pid is None
+    assert resp.runtime.status.value == "failed"
+    assert resp.runtime.failure_stage.value == "resource"
+    assert resp.runtime.failure_class.value == "execution"
+    assert resp.runtime.resource.enforcement == "hard"
+    assert resp.runtime.resource.verified is None
+    assert resp.runtime.resource.degraded is False
