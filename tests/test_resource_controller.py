@@ -10,6 +10,7 @@
 
 import asyncio
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -41,6 +42,7 @@ from trimum_core.resource_controller import (
 from trimum_core.live_console import TokenStatusPanel
 from trimum_core.security_rule import SecurityRule
 from trimum_core.policy_engine import PolicyEngine
+from trimum_core.runtime_process import RuntimeResult
 
 
 class TestPsutilController:
@@ -345,6 +347,104 @@ class TestCgroupMetrics:
         assert result.applied is False
         assert result.verified is False
         assert result.enforced is False
+
+    @pytest.mark.asyncio
+    async def test_get_usage_marks_all_missing_cgroup_files(self, tmp_path):
+        agent_dir = tmp_path / "trimum" / "agent_a"
+        agent_dir.mkdir(parents=True)
+
+        controller = CgroupV2Controller(cgroup_root=tmp_path)
+        usage = await controller.get_usage("agent_a")
+
+        assert usage.memory_mb == 0.0
+        assert usage.cpu_percent == 0.0
+        assert usage.io_read_bytes == 0
+        assert usage.io_write_bytes == 0
+        assert usage.missing_metrics == ["memory.current", "cpu.stat", "io.stat"]
+
+    @pytest.mark.asyncio
+    async def test_get_usage_flags_empty_or_malformed_but_not_empty_io(self, tmp_path):
+        agent_dir = tmp_path / "trimum" / "agent_a"
+        agent_dir.mkdir(parents=True)
+        (agent_dir / "memory.current").write_text("", encoding="utf-8")
+        (agent_dir / "cpu.stat").write_text("usage_usec nope\n", encoding="utf-8")
+        (agent_dir / "io.stat").write_text("", encoding="utf-8")
+
+        controller = CgroupV2Controller(cgroup_root=tmp_path)
+        usage = await controller.get_usage("agent_a")
+
+        assert usage.missing_metrics == ["memory.current", "cpu.stat"]
+        assert usage.memory_mb == 0.0
+        assert usage.cpu_percent == 0.0
+        assert usage.io_read_bytes == 0
+        assert usage.io_write_bytes == 0
+
+    @pytest.mark.asyncio
+    async def test_get_usage_parses_units_and_cpu_delta(self, tmp_path, monkeypatch):
+        agent_dir = tmp_path / "trimum" / "agent_a"
+        agent_dir.mkdir(parents=True)
+        (agent_dir / "memory.current").write_text(str(3 * 1024 * 1024), encoding="utf-8")
+        (agent_dir / "cpu.stat").write_text("usage_usec 500000\n", encoding="utf-8")
+
+        controller = CgroupV2Controller(cgroup_root=tmp_path)
+        monkeypatch.setattr("trimum_core.resource_controller.time.time", lambda: 1000.0)
+        first = await controller.get_usage("agent_a")
+
+        (agent_dir / "cpu.stat").write_text("usage_usec 2500000\n", encoding="utf-8")
+        monkeypatch.setattr("trimum_core.resource_controller.time.time", lambda: 1002.0)
+        usage = await controller.get_usage("agent_a")
+
+        assert first.cpu_percent == 0.0
+        assert usage.memory_mb == 3.0
+        assert usage.cpu_percent == 100.0
+        assert usage.missing_metrics == ["io.stat"]
+
+    @pytest.mark.asyncio
+    async def test_get_limits_matches_kernel_readback_after_prepare(self, tmp_path):
+        controller = CgroupV2Controller(cgroup_root=tmp_path)
+        limits = ResourceLimits(max_cpu_percent=125, max_memory_mb=256)
+
+        prepared = await controller.prepare_cgroup("agent_a", limits)
+
+        assert prepared.prepared is True
+        read_back = await controller.get_limits("agent_a")
+        assert read_back.max_cpu_percent == 125.0
+        assert read_back.max_memory_mb == 256.0
+        agent_dir = tmp_path / "trimum" / "agent_a"
+        assert (agent_dir / "cpu.max").read_text(encoding="utf-8") == "125000 100000"
+        assert (agent_dir / "memory.max").read_text(encoding="utf-8") == str(256 * 1024 * 1024)
+
+    @pytest.mark.asyncio
+    async def test_runtime_result_reports_same_memory_events(self, tmp_path, monkeypatch):
+        leaf = tmp_path / "trimum" / "run"
+        leaf.mkdir(parents=True)
+        (leaf / "cgroup.kill").write_text("", encoding="utf-8")
+        (leaf / "cgroup.events").write_text("populated 0\n", encoding="utf-8")
+        (leaf / "memory.events").write_text("oom_kill 2\nhigh 5\n", encoding="utf-8")
+
+        class _FakeProc:
+            returncode = 0
+
+            async def wait(self):
+                return 0
+
+        result = RuntimeResult(
+            request_id="r",
+            source="test",
+            process=_FakeProc(),
+            sandbox="x",
+            seccomp="x",
+            resource="cgroup",
+            leaf=leaf,
+        )
+        # 普通临时目录里有 cgroup.kill / memory.events 等真实文件，不会像 cgroup
+        # 虚拟目录那样允许 rmdir；本用例只校验计数器映射，故让 rmdir 递归清理。
+        monkeypatch.setattr(type(leaf), "rmdir", lambda self: shutil.rmtree(self))
+        await result.close()
+
+        assert result.oom_kills == 2
+        assert result.high_events == 5
+        assert not leaf.exists()
 
 
 class TestResourceEnforcementConfig:

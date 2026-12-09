@@ -32,7 +32,15 @@ log = logging.getLogger("trimum_core.resource_controller")
 
 @dataclass
 class ResourceUsage:
-    """Snapshot of an agent's current resource consumption."""
+    """Snapshot of an agent's current resource consumption.
+
+    Units: ``cpu_percent`` is a percentage of a single core, ``memory_mb``
+    is MiB (1024 x 1024 bytes), and the ``io_*_bytes`` counters are bytes.
+    ``missing_metrics`` lists the cgroup files that could not be read as
+    numbers (``"memory.current"``, ``"cpu.stat"`` or ``"io.stat"``); their
+    numeric fields keep their zero defaults and must not be treated as real
+    zero usage by callers.
+    """
 
     cpu_percent: float = 0.0
     memory_mb: float = 0.0
@@ -42,6 +50,7 @@ class ResourceUsage:
     network_requests_1m: int = 0
     memory_events: dict[str, int] | None = None
     memory_pressure_some_usec: int | None = None
+    missing_metrics: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -567,18 +576,28 @@ class CgroupV2Controller(ResourceController):
         )
 
         memory_current = self._read_text(agent_id, "memory.current")
-        if memory_current is not None:
+        if memory_current is None or not memory_current:
+            usage.missing_metrics.append("memory.current")
+        else:
             try:
                 usage.memory_mb = int(memory_current) / (1024 * 1024)
             except ValueError:
-                pass
+                usage.missing_metrics.append("memory.current")
 
         cpu_stat = self._read_text(agent_id, "cpu.stat")
-        if cpu_stat is not None:
-            usage.cpu_percent = self._cpu_percent_from_stat(agent_id, cpu_stat)
+        if cpu_stat is None or not cpu_stat:
+            usage.missing_metrics.append("cpu.stat")
+        else:
+            cpu_percent = self._cpu_percent_from_stat(agent_id, cpu_stat)
+            if cpu_percent is None:
+                usage.missing_metrics.append("cpu.stat")
+            else:
+                usage.cpu_percent = cpu_percent
 
         io_stat = self._read_text(agent_id, "io.stat")
-        if io_stat is not None:
+        if io_stat is None:
+            usage.missing_metrics.append("io.stat")
+        else:
             usage.io_read_bytes, usage.io_write_bytes = _parse_io_stat(io_stat)
 
         events = self._read_text(agent_id, "memory.events")
@@ -599,7 +618,7 @@ class CgroupV2Controller(ResourceController):
 
         return usage
 
-    def _cpu_percent_from_stat(self, agent_id: str, cpu_stat: str) -> float:
+    def _cpu_percent_from_stat(self, agent_id: str, cpu_stat: str) -> float | None:
         usage_usec: int | None = None
         for line in cpu_stat.splitlines():
             key, _, value = line.partition(" ")
@@ -607,11 +626,11 @@ class CgroupV2Controller(ResourceController):
                 try:
                     usage_usec = int(value)
                 except ValueError:
-                    return 0.0
+                    return None
                 break
 
         if usage_usec is None:
-            return 0.0
+            return None
 
         now = time.time()
         previous = self._last_cpu.get(agent_id)
