@@ -292,6 +292,16 @@ def test_read_half_line_not_consumed_until_completed(tmp_path):
     assert new_offset2 == p.stat().st_size
 
 
+def test_read_only_partial_line_does_not_advance_offset(tmp_path):
+    p = tmp_path / "alerts.jsonl"
+    p.write_bytes(_line({"kind": "map_write", "pid": 2})[:-1])
+
+    alerts, new_offset = B.read_new_alerts(p, 0)
+
+    assert alerts == []
+    assert new_offset == 0
+
+
 def test_read_missing_file_returns_empty_keeps_offset(tmp_path):
     missing = tmp_path / "nope.jsonl"
     alerts, new_offset = B.read_new_alerts(missing, 123)
