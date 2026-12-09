@@ -312,3 +312,23 @@ G 编号独立于 U/R 工单。G0/G1 可以与核心复用规划并行；真实�
 - 真机调查：2026-12-09 只读 SSH，命令与输出见 §2；未修改系统配置、未修改业务代码。
 - Newelle：`github.com/qwersyk/Newelle`（GPL-3.0）、Flathub `io.github.qwersyk.Newelle`；许可证结论基于公开标注，未做逐文件审计。
 - **限制**：未运行测试、未验证 Bridge 接口签名（G1 定）、未核查 GNOME AI Search Provider、未验证 Portal GlobalShortcuts 之外的后端差异；本计划不替代 Codex Plan Mode 的源码级规划输出。
+
+## 12. 开工顺序（2026-12-09）
+
+原则：先确立基线，再收敛 R1/R2（U1/U2），G1 设计可并行、真实接线等 U1/U2 验收；一次只做一件事。
+
+| 步骤 | 内容 | 依赖 | 谁 | 验收 |
+|---|---|---|---|---|
+| 0 | 复跑全量，确立基线 | 无 | qwen 跑，ds 验 | 全量通过，对上 2534/4 基线；工作树现已干净（server@7de52f5），复跑是确认基线 |
+| 1 | R1-10a RuntimeKernel 契约冻结（+ R1-15 失败分类） | 步骤 0 | qwen，ds 验 | 字段覆盖 trm ask/exec、HTTP、AgentManager、delegation、WorkflowRuntime 的现有差异；不绕过 Gateway |
+| 2 | G1 D-Bus 契约冻结 + Bridge 骨架（Mock Core，不接 live Runtime） | 步骤 0；可与步骤 1 并行 | qwen，ds 验 | D-Bus 接口文档冻结；Bridge 能激活、能返回状态、能拒绝非法调用；不碰 live Runtime；到 RuntimeRequest 的映射待步骤 6 对齐 |
+| 3 | R1-10b AgentManager/delegation 接入统一入口 | 步骤 1 | qwen，ds 验 | 两条路径对同一请求给出等价的 policy/sandbox/resource 决策；旧调用方兼容 |
+| 4 | R1-10c CLI/HTTP/Workflow 接入 + R1-11 统一 Resource Manager + R1-16 真实安全验收测试集 | 步骤 3 | qwen，ds 验 | 同一请求经 CLI/HTTP 等价决策；HTTP 关时 CLI 全链路可用；hard 失败拒绝启动并返回 FAILED；R1-12 HTTP 收敛与 R2-10/11 指标可并行 |
+| 5 | U1/U2 边界验收（G1 的放行点） | 步骤 1–4 | ds 验，本人裁决 | U1/U2 边界验收通过 |
+| 6 | G1 真实接线（Bridge ↔ live Runtime） | 步骤 5 | qwen，ds 验 | 一个真实 Codex 工单从提交到结果全程走 Bridge；负测（伪造请求、断线、重复 ID、未授权用户、沙箱 Agent 调审批）全过；CLI 原链路不受影响 |
+| 7 | G2 Shell 与原生审批 | 步骤 6 | qwen，ds 验 | Shell disable/enable 无泄漏；拒绝/过期/重放无副作用；未完成可信审批时高风险功能保持禁用 |
+| 8 | P0 垂直切片端到端验收（场景 A 编程） | 步骤 7 | qwen，ds 验；本人确认 | 快捷键 → 提交 → 确认工作区 → Codex 执行 → 通知 → 查看结果，全程真实 Core；审批拒绝/批准均产生可核对审计 |
+| 9 | G3 → G4 → G5（P1） | 步骤 6/7 | qwen，ds 验 | 各按 §6；python3-nautilus 已装好，G4 前置已满足 |
+| 10 | G6 → G7（P2） | 步骤 9；G7 另需 U7–U10 | qwen，ds 验 | 各按 §6 |
+
+不做的（现在）：R3–R6 继续冻结（只出设计，不写实现）；不改 GNOME/Mutter 源码；不引入 Electron；不另建 Runtime。
