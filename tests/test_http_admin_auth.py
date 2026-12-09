@@ -100,3 +100,37 @@ def test_non_ascii_token_is_rejected_not_crashing(tmp_path, monkeypatch):
     )
 
     assert response.status_code == 401
+
+
+def test_http_execute_uses_runtime_wrapper_and_preserves_request(tmp_path, monkeypatch):
+    """POST /api/execute 走 execute_with_runtime(http.execute)，旧请求字段不被改写。"""
+    monkeypatch.delenv(ADMIN_TOKEN_ENV, raising=False)
+    config = build_config(tmp_path)
+    config.set("core.http_admin_token", STRONG_TOKEN)
+    app = create_app(config)
+
+    from trimum_core.models import ExecuteResponse
+
+    seen: dict = {}
+
+    class FakeGateway:
+        async def execute(self, request):
+            seen["request"] = request
+            return ExecuteResponse(status="success", output="hi\n", exit_code=0)
+
+    app.state.trimum.tool_gateway = FakeGateway()
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/execute",
+        json={"tool": "shell", "args": ["echo", "hi"], "agent_id": "api", "source_type": "human"},
+        headers={ADMIN_TOKEN_HEADER: STRONG_TOKEN},
+    )
+    assert response.status_code == 200
+    runtime = response.json()["runtime"]
+    assert runtime["entry"] == "http.execute"
+    assert runtime["policy"]["source"] == "http.execute"
+    assert runtime["status"] == "succeeded"
+    assert runtime["request_id"]
+    assert seen["request"].agent_id == "api"
+    assert seen["request"].args == ["echo", "hi"]

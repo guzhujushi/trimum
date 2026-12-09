@@ -28,6 +28,8 @@ from .models import (
     ToolType,
 )
 from .tool_gateway import ToolGateway
+from .runtime_adapter import execute_with_runtime
+from .runtime_contract import RuntimeEntry
 from .approvals import ApprovalStore
 from .behavior_monitor import BehaviorMonitor
 from .audit_store import AuditStore
@@ -572,7 +574,7 @@ def create_app(config: Config) -> FastAPI:
     @app.post("/api/execute", response_model=ExecuteResponse)
     async def execute(request: ExecuteRequest):
         """Execute a tool command via Tool Gateway."""
-        response = await state.tool_gateway.execute(request)
+        response = await execute_with_runtime(state.tool_gateway, request, entry=RuntimeEntry.HTTP_EXECUTE)
         # Publish event
         state.event_bus.publish(
             SystemEvent(
