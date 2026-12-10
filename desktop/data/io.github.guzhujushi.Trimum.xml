@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<node name="/io/github/guzhujushi/Trimum">
+  <interface name="io.github.guzhujushi.Trimum.Bridge1">
+    <method name="GetCapabilities">
+      <arg name="caps_json" type="s" direction="out"/>
+    </method>
+    <method name="GetStatus">
+      <arg name="status_json" type="s" direction="out"/>
+    </method>
+    <method name="SubmitTask">
+      <arg name="task_json" type="s" direction="in"/>
+      <arg name="result_json" type="s" direction="out"/>
+    </method>
+    <method name="CancelRun">
+      <arg name="run_id" type="s" direction="in"/>
+      <arg name="result_json" type="s" direction="out"/>
+    </method>
+    <method name="GetRunSnapshot">
+      <arg name="run_id" type="s" direction="in"/>
+      <arg name="run_json" type="s" direction="out"/>
+    </method>
+    <method name="OpenApproval">
+      <arg name="approval_id" type="s" direction="in"/>
+      <arg name="approval_json" type="s" direction="out"/>
+    </method>
+    <method name="ResolveApproval">
+      <arg name="approval_id" type="s" direction="in"/>
+      <arg name="accepted" type="b" direction="in"/>
+      <arg name="challenge" type="s" direction="in"/>
+      <arg name="approval_json" type="s" direction="out"/>
+    </method>
+    <method name="InvokeDesktopAction">
+      <arg name="action_json" type="s" direction="in"/>
+      <arg name="result_json" type="s" direction="out"/>
+    </method>
+    <signal name="StatusChanged">
+      <arg name="status_json" type="s"/>
+    </signal>
+    <signal name="RunChanged">
+      <arg name="run_json" type="s"/>
+    </signal>
+    <signal name="ApprovalPending">
+      <arg name="approval_json" type="s"/>
+    </signal>
+  </interface>
+</node>

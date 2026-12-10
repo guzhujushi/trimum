@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=io.github.guzhujushi.Trimum
+Exec=/usr/bin/env PYTHONPATH=/opt/trimum /usr/bin/python3 -m desktop.bridge.service
