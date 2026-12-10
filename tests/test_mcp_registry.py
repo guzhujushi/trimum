@@ -342,3 +342,35 @@ class TestPool:
             assert client.to_dict()["server_info"]["name"] == "echo"
         finally:
             await pool.close_all()
+
+class TestResourceEnforcementField:
+    """R1-11b：definition 显式声明 stdio 进程的 hard/soft。"""
+
+    def test_default_is_empty_soft(self):
+        item = MCPServerDefinition(name="s", command="x")
+        assert item.resource_enforcement == ""
+
+    def test_valid_values_accepted(self):
+        for value in ("soft", "hard"):
+            assert (
+                MCPServerDefinition(name="s", command="x", resource_enforcement=value)
+                .resource_enforcement
+                == value
+            )
+
+    def test_invalid_values_rejected(self):
+        for bad in ("HARD", "yes", 1):
+            with pytest.raises(Exception):
+                MCPServerDefinition(name="s", command="x", resource_enforcement=bad)
+
+    def test_to_dict_includes_field_without_leaking_env_or_headers(self):
+        item = MCPServerDefinition(
+            name="s", command="x", resource_enforcement="hard",
+            env={"TOKEN": "secret-value"}, headers={"AUTH": "tok-value"},
+        )
+        data = item.to_dict()
+        assert data["resource_enforcement"] == "hard"
+        assert data["env_keys"] == ["TOKEN"]
+        assert data["header_keys"] == ["AUTH"]
+        blob = str(data)
+        assert "secret-value" not in blob and "tok-value" not in blob

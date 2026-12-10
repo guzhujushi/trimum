@@ -208,3 +208,112 @@ class TestFailures:
         with pytest.raises(MCPDisconnected):
             await client.call_tool("echo", {"text": "x"})
         assert client.pid is None
+
+# ── R1-11b：MCP 定义 → 统一 ResourcePolicy ─────────────────────────────────
+
+from trimum_core import mcp_client as mcp_client_mod  # noqa: E402
+from trimum_core.mcp_client import _definition_policy  # noqa: E402
+from trimum_core.resource_controller import ResourceLimits  # noqa: E402
+
+
+def test_definition_policy_default_is_soft(monkeypatch):
+    monkeypatch.setenv("TRIMUM_RESOURCE_ENFORCEMENT", "soft")
+    policy = _definition_policy(definition())
+    assert policy.enforcement == "soft"
+    assert policy.limits == ResourceLimits()
+
+
+def test_definition_policy_explicit_hard(monkeypatch):
+    monkeypatch.setenv("TRIMUM_RESOURCE_ENFORCEMENT", "soft")
+    policy = _definition_policy(definition(resource_enforcement="hard"))
+    assert policy.enforcement == "hard"
+
+
+def test_definition_policy_caps_enter_limits(monkeypatch):
+    monkeypatch.setenv("TRIMUM_RESOURCE_ENFORCEMENT", "soft")
+    policy = _definition_policy(definition(max_memory_mb=256, max_cpu_percent=50))
+    assert policy.limits.max_memory_mb == 256.0
+    assert policy.limits.max_cpu_percent == 50.0
+
+
+def test_definition_policy_explicit_zero_is_unlimited(monkeypatch):
+    # 7d：definition 显式 0 = 不设限（0.0 进入 policy.limits）；
+    # 字段缺省（未显式给出）仍回落 controller 默认 80/512。
+    monkeypatch.setenv("TRIMUM_RESOURCE_ENFORCEMENT", "soft")
+    policy = _definition_policy(definition(max_memory_mb=0, max_cpu_percent=0))
+    assert policy.enforcement == "soft"
+    assert policy.limits.max_memory_mb == 0.0
+    assert policy.limits.max_cpu_percent == 0.0
+    default = _definition_policy(definition())
+    assert default.limits == ResourceLimits()
+
+
+def test_definition_policy_zero_does_not_loosen_manager_caps(monkeypatch):
+    # ⑥⑦：manager 配置 64MB/25% 时，definition 显式 0 不得放宽。
+    from trimum_core.config import Config
+
+    monkeypatch.setenv("TRIMUM_RESOURCE_ENFORCEMENT", "soft")
+    manager = {"max_memory_mb": 64, "max_cpu_percent": 25}
+    monkeypatch.setattr(
+        Config, "get",
+        lambda self, key, default=None: dict(manager)
+        if key == "agent_manager.resource_limits" else default,
+    )
+    policy = _definition_policy(definition(max_memory_mb=0, max_cpu_percent=0))
+    assert policy.limits.max_memory_mb == 64.0
+    assert policy.limits.max_cpu_percent == 25.0
+    assert policy.enforcement == "soft"
+
+
+def test_definition_policy_global_hard_env_still_applies(monkeypatch):
+    # 全局 hard（env 层）对 MCP 同样生效：MCP 自己的默认只是 soft。
+    monkeypatch.setenv("TRIMUM_RESOURCE_ENFORCEMENT", "hard")
+    assert _definition_policy(definition()).enforcement == "hard"
+    monkeypatch.setenv("TRIMUM_RESOURCE_ENFORCEMENT", "soft")
+    assert _definition_policy(definition(resource_enforcement="hard")).enforcement == "hard"
+
+
+@pytest.mark.asyncio
+class TestStartPolicy:
+    async def test_start_builds_policy_from_definition(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("TRIMUM_RESOURCE_ENFORCEMENT", "soft")
+        seen = {}
+
+        class _Proc:
+            pid = 4242
+            returncode = None
+            stdin = None
+
+            def kill(self):
+                self.returncode = -9
+
+            async def wait(self):
+                return 0
+
+        async def fake_spawn_local(request, **kwargs):
+            seen["request"] = request
+            run = SimpleNamespace(
+                request_id="req", process=_Proc(), sandbox="off", seccomp="off",
+                resource="soft:degraded:no-cgroup-root", leaf=None,
+                oom_kills=None, high_events=None, cpu_max="", memory_max="",
+                degraded=True, detail="unit",
+            )
+
+            async def close():
+                return None
+
+            run.close = close
+            return run
+
+        monkeypatch.setattr(mcp_client_mod, "spawn_local", fake_spawn_local)
+        client = MCPClient(
+            definition(resource_enforcement="hard", max_memory_mb=128),
+            log_dir=tmp_path / "logs",
+        )
+        await client.start()
+        request = seen["request"]
+        assert request.policy.enforcement == "hard"
+        assert request.policy.limits.max_memory_mb == 128.0
+        assert request.limits.max_memory_mb == 128.0
+        assert client.alive
+        await client.close()

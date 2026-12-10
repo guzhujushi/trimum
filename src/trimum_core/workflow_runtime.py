@@ -45,12 +45,18 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import Any, Coroutine
+from typing import Any, Coroutine, Mapping
 from dataclasses import asdict
 
 from pydantic import BaseModel, Field
 
 from . import workflow_receipts
+from .resource_controller import (
+    ResourcePolicy,
+    default_resource_enforcement,
+    resource_policy_from_config,
+    resolve_resource_policy,
+)
 from .runtime_process import RuntimeRequest, spawn_local
 from .runtime_adapter import execute_with_runtime
 from .runtime_contract import RuntimeEntry
@@ -126,6 +132,41 @@ def workflow_enabled(workflow: WorkflowDefV2) -> bool:
     if isinstance(ecosystem, dict) and "enabled" in ecosystem:
         return bool(ecosystem["enabled"])
     return True
+
+
+def _manager_resource_config() -> dict[str, Any]:
+    """⑥ manager 全局资源上限（与 agent_manager 同源读取）。
+
+    照 ``agent_manager._manager_resource_config`` 的取值方式读
+    ``agent_manager.resource_limits``（enforcement 仍由
+    ``default_resource_enforcement()`` 解析）；缺失 / 坏配置静默返回空。
+    """
+    try:
+        from .config import Config
+
+        raw_limits = Config().get("agent_manager.resource_limits")
+    except Exception:
+        return {}
+    if isinstance(raw_limits, Mapping):
+        return {"resource_limits": dict(raw_limits)}
+    return {}
+
+
+def _codex_node_policy(config: Any) -> ResourcePolicy:
+    """codex 节点资源策略（R1-11b）：manager/全局默认 + 节点配置收紧。
+
+    ``node.config`` 与 spawn config 同形状：可写 ``resource_limits`` 与
+    ``resource_enforcement``；缺失 / 坏值静默回落，不得让节点启动失败
+    （hard 确实不可满足由 ``spawn_local`` 统一拒绝）。⑥：manager 全局
+    上限并入 base，节点配置只能在其上收紧。
+    """
+    manager_config: dict[str, Any] = {
+        "resource_enforcement": default_resource_enforcement(),
+    }
+    manager_config.update(_manager_resource_config())
+    base = resolve_resource_policy(manager_config=manager_config)
+    mapping: Mapping[str, Any] = config if isinstance(config, Mapping) else {}
+    return resource_policy_from_config(mapping, base=base, source="workflow.node")
 
 
 class NodeRunRecord(BaseModel):
@@ -1073,6 +1114,7 @@ class WorkflowRuntime:
             argv=tuple(argv),
             cwd=node.config.get("cwd") or None,
             environment={"TRIMUM_WORKFLOW_ID": str(wf_id), "TRIMUM_WORKFLOW_NODE": str(node.id)},
+            policy=_codex_node_policy(node.config),
         )
         timeout = float(node.timeout_seconds or 30.0)
         gateway = self._ensure_gateway()
@@ -1096,7 +1138,9 @@ class WorkflowRuntime:
                 await run.close()
                 authorized.sandbox, authorized.seccomp = run.sandbox, run.seccomp
                 evidence.update(request_id=run.request_id, resource=run.resource,
-                                oom_kills=run.oom_kills, memory_high_events=run.high_events)
+                                oom_kills=run.oom_kills, memory_high_events=run.high_events,
+                                cpu_max=run.cpu_max, memory_max=run.memory_max,
+                                resource_degraded=run.degraded, resource_detail=run.detail)
             return ExecuteResponse(
                 output=(stdout or b"").decode("utf-8", errors="replace"),
                 exit_code=run.process.returncode, sandbox=run.sandbox, seccomp=run.seccomp,

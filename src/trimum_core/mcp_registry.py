@@ -143,9 +143,12 @@ class MCPServerDefinition(BaseModel):
     risk: str = "medium"
     timeout: float = 30.0
     idle_ttl: float = DEFAULT_IDLE_TTL
-    #: cgroup caps for the stdio process (0 = keep the controller's default).
+    #: cgroup caps for the stdio process (explicit 0 = unlimited, see
+    #: docs/architecture/resource-policy.md §4; omitted = base defaults).
     max_memory_mb: float = 0.0
     max_cpu_percent: float = 0.0
+    #: Resource enforcement for the stdio process ("" = unspecified = soft).
+    resource_enforcement: Literal["", "soft", "hard"] = ""
     enabled: bool = False
     allow_tools: list[str] = Field(default_factory=list)
     deny_tools: list[str] = Field(default_factory=list)
@@ -268,6 +271,7 @@ class MCPServerDefinition(BaseModel):
             "idle_ttl": self.idle_ttl,
             "max_memory_mb": self.max_memory_mb,
             "max_cpu_percent": self.max_cpu_percent,
+            "resource_enforcement": self.resource_enforcement,
             "enabled": self.enabled,
             "allow_tools": list(self.allow_tools),
             "deny_tools": list(self.deny_tools),

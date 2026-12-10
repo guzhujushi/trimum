@@ -221,3 +221,133 @@ async def test_codex_hard_failure_precedes_spawn(tmp_path, monkeypatch):
     record = await _codex_wf(tmp_path, "codex", "go").run_now("wf-codex")
     assert not record.ok
     assert not marker.exists()
+
+
+# ── R1-11b：codex 节点资源策略透传 ─────────────────────────────────────────
+
+from types import SimpleNamespace  # noqa: E402
+
+
+class _FakeCodexProcess:
+    def __init__(self):
+        self.returncode = 0
+        self.stdin = None
+
+    async def communicate(self):
+        return (b"ok", None)
+
+    async def wait(self):
+        return 0
+
+
+def _fake_run(**overrides):
+    base = SimpleNamespace(
+        request_id="req-1",
+        process=_FakeCodexProcess(),
+        sandbox="workspace-write",
+        seccomp="workspace-write",
+        resource="cgroup-v2",
+        oom_kills=None,
+        high_events=None,
+        leaf=None,
+        cpu_max="80000 100000",
+        memory_max="536870912",
+        degraded=False,
+        detail="limits verified",
+    )
+    for key, value in overrides.items():
+        setattr(base, key, value)
+
+    async def close():
+        return None
+
+    base.close = close
+    return base
+
+
+def _patched_spawn(monkeypatch, fake_run):
+    seen = {}
+
+    async def fake_spawn_local(request, **kwargs):
+        seen["request"] = request
+        return fake_run
+
+    monkeypatch.setattr("trimum_core.workflow_runtime.spawn_local", fake_spawn_local)
+    return seen
+
+
+def _codex_node(config: dict):
+    return NodeDefinition(
+        id="step_0_task_0",
+        label="codex",
+        handler="codex",
+        config=config,
+    )
+
+
+@pytest.mark.asyncio
+async def test_codex_node_passes_node_resource_policy(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRIMUM_RESOURCE_ENFORCEMENT", "soft")
+    seen = _patched_spawn(monkeypatch, _fake_run())
+    runtime = WorkflowRuntime(EventBus(), runs_path=tmp_path / "runs.jsonl")
+    node = _codex_node({
+        "agent_type": "codex",
+        "instruction": "go",
+        "resource_limits": {"max_memory_mb": 256, "max_cpu_percent": 50},
+        "resource_enforcement": "hard",
+    })
+    result = await runtime._handle_codex_node("wf", node, {"triggered_by": "manual"})
+    assert result["success"] is True
+    policy = seen["request"].policy
+    assert policy.enforcement == "hard"
+    assert policy.limits.max_memory_mb == 256
+    assert policy.limits.max_cpu_percent == 50
+
+
+@pytest.mark.asyncio
+async def test_codex_node_broken_resource_config_falls_back_silently(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRIMUM_RESOURCE_ENFORCEMENT", "soft")
+    seen = _patched_spawn(monkeypatch, _fake_run())
+    runtime = WorkflowRuntime(EventBus(), runs_path=tmp_path / "runs.jsonl")
+    node = _codex_node({
+        "agent_type": "codex",
+        "instruction": "go",
+        "resource_limits": {"max_memory_mb": "nonsense"},
+        "resource_enforcement": "banana",
+    })
+    result = await runtime._handle_codex_node("wf", node, {"triggered_by": "manual"})
+    assert result["success"] is True
+    policy = seen["request"].policy
+    assert policy.enforcement == "soft"
+    assert policy.limits.max_memory_mb == 512.0
+
+
+@pytest.mark.asyncio
+async def test_codex_node_default_soft_when_unconfigured(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRIMUM_RESOURCE_ENFORCEMENT", "soft")
+    seen = _patched_spawn(monkeypatch, _fake_run())
+    runtime = WorkflowRuntime(EventBus(), runs_path=tmp_path / "runs.jsonl")
+    node = _codex_node({"agent_type": "codex", "instruction": "go"})
+    await runtime._handle_codex_node("wf", node, {"triggered_by": "manual"})
+    assert seen["request"].policy.enforcement == "soft"
+
+
+@pytest.mark.asyncio
+async def test_codex_node_evidence_contains_resource_readback(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRIMUM_RESOURCE_ENFORCEMENT", "soft")
+    _patched_spawn(monkeypatch, _fake_run(
+        cpu_max="25000 100000",
+        memory_max="268435456",
+        degraded=True,
+        detail="no delegated cgroup root",
+        resource="soft:degraded:no-cgroup-root",
+    ))
+    runtime = WorkflowRuntime(EventBus(), runs_path=tmp_path / "runs.jsonl")
+    node = _codex_node({"agent_type": "codex", "instruction": "go"})
+    result = await runtime._handle_codex_node("wf", node, {"triggered_by": "manual"})
+    assert result["success"] is True
+    assert result["cpu_max"] == "25000 100000"
+    assert result["memory_max"] == "268435456"
+    assert result["resource_degraded"] is True
+    assert "no delegated cgroup root" in result["resource_detail"]
+    assert result["resource"] == "soft:degraded:no-cgroup-root"

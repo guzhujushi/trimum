@@ -33,10 +33,16 @@ import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from .logger import get_logger
-from .resource_controller import ResourceLimits
+from .resource_controller import (
+    ResourceLimits,
+    ResourcePolicy,
+    default_resource_enforcement,
+    resource_policy_from_config,
+    resolve_resource_policy,
+)
 from .runtime_process import RuntimeRequest, RuntimeResult, spawn_local
 from .sandbox_exec import SandboxError
 
@@ -71,6 +77,62 @@ HTTP_TRANSPORTS = {"http", "streamable-http", "streamable_http"}
 SESSION_HEADER = "Mcp-Session-Id"
 PROTOCOL_HEADER = "MCP-Protocol-Version"
 SSE_CONTENT_TYPE = "text/event-stream"
+
+
+def _manager_resource_config() -> dict[str, Any]:
+    """⑥ manager 全局资源上限（与 agent_manager 同源读取）。
+
+    照 ``agent_manager._manager_resource_config`` 的取值方式读
+    ``agent_manager.resource_limits``（enforcement 仍由
+    ``default_resource_enforcement()`` 解析）；缺失 / 坏配置静默返回空。
+    """
+    try:
+        from .config import Config
+
+        raw_limits = Config().get("agent_manager.resource_limits")
+    except Exception:
+        return {}
+    if isinstance(raw_limits, Mapping):
+        return {"resource_limits": dict(raw_limits)}
+    return {}
+
+
+def _definition_policy(definition: Any) -> ResourcePolicy:
+    """MCP definition -> unified ResourcePolicy (R1-11b).
+
+    MCP defaults to **soft**: only an explicit ``resource_enforcement ==
+    "hard"`` on the definition (empty string = unspecified) tightens to hard;
+    the global enforcement (env > config > soft) still applies as the base
+    layer.  ⑥: the manager-wide ``agent_manager.resource_limits`` are folded
+    into the base, so a definition can only tighten, never loosen.  Only
+    values the definition actually set take part in tightening: an explicit
+    ``0`` is the "unlimited" sentinel (``resource-policy.md`` §4) and enters
+    ``policy.limits`` as ``0``; field defaults (unset) and bad values fall
+    back silently.
+    """
+    explicit = getattr(definition, "model_fields_set", None)
+    mapping: dict[str, Any] = {}
+    for key in ("max_memory_mb", "max_cpu_percent"):
+        if explicit is not None and key not in explicit:
+            continue  # 字段默认值，definition 未显式给出
+        raw = getattr(definition, key, None)
+        if raw is None:
+            continue
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if value >= 0:
+            mapping[key] = value
+    enforcement = str(getattr(definition, "resource_enforcement", "") or "")
+    if enforcement:
+        mapping["resource_enforcement"] = enforcement
+    manager_config: dict[str, Any] = {
+        "resource_enforcement": default_resource_enforcement(),
+    }
+    manager_config.update(_manager_resource_config())
+    base = resolve_resource_policy(manager_config=manager_config)
+    return resource_policy_from_config(mapping or None, base=base, source="mcp")
 HTTP_ACCEPT = "application/json, text/event-stream"
 
 
@@ -569,6 +631,7 @@ class MCPClient:
             source="mcp.stdio", argv=tuple(argv),
             cwd=str(getattr(self.definition, "cwd", "") or "") or None,
             environment=environment, limits=getattr(self.definition, "limits", ResourceLimits()),
+            policy=_definition_policy(self.definition),
         )
         stderr = self._open_stderr()
         try:
