@@ -308,3 +308,146 @@ class TestFromMapping:
     def test_invalid_value_raises_via_post_init(self):
         with pytest.raises(ValueError):
             sl.Limits.from_mapping({"memory_max": "0"})
+
+
+class TestLimitsFromPolicy:
+    """R1-11c 片1：``Limits.from_policy`` 由统一 ResourcePolicy 派生（纯函数，不派生进程）。"""
+
+    def _policy(self, **limits_kwargs):
+        from trimum_core import resource_controller as rc
+
+        return rc.ResourcePolicy(limits=rc.ResourceLimits(**limits_kwargs))
+
+    @pytest.mark.parametrize(
+        "memory_mb,cpu_percent,expected_memory,expected_cpu",
+        [
+            (0, 0, None, None),
+            (-512, -80, None, None),
+            (0, 80, None, 80),
+            (512, 0, 512 * 1024 ** 2, None),
+        ],
+    )
+    def test_non_positive_falls_back_to_defaults(self, memory_mb, cpu_percent,
+                                                  expected_memory, expected_cpu):
+        """policy 非正值 = 无限制 sentinel ⇒ 该维回落 Limits() 默认，不抛、不把 0 传给 __post_init__。"""
+        default = sl.Limits()
+        limits = sl.Limits.from_policy(
+            self._policy(max_memory_mb=memory_mb, max_cpu_percent=cpu_percent)
+        )
+        assert limits.memory_max_bytes == (default.memory_max_bytes if expected_memory is None
+                                           else expected_memory)
+        assert limits.cpu_quota_percent == (default.cpu_quota_percent if expected_cpu is None
+                                            else expected_cpu)
+
+    @pytest.mark.parametrize(
+        "memory_mb,expected_bytes",
+        [(512, 512 * 1024 ** 2), (1, 1024 ** 2), (0.5, 1024 ** 2 // 2)],
+    )
+    def test_mib_to_bytes(self, memory_mb, expected_bytes):
+        limits = sl.Limits.from_policy(self._policy(max_memory_mb=memory_mb))
+        assert limits.memory_max_bytes == expected_bytes
+
+    @pytest.mark.parametrize(
+        "cpu_percent,expected",
+        [(80, 80), (79.3, 80), (0.5, 1), (250, 250)],
+    )
+    def test_cpu_percent_to_int(self, cpu_percent, expected):
+        limits = sl.Limits.from_policy(self._policy(max_cpu_percent=cpu_percent))
+        assert limits.cpu_quota_percent == expected
+
+    def test_tasks_and_no_new_privileges_keep_defaults(self):
+        """policy 不携带 tasks_max / no_new_privileges ⇒ 沿用 Limits() 内置默认。"""
+        default = sl.Limits()
+        limits = sl.Limits.from_policy(self._policy(max_memory_mb=256, max_cpu_percent=50))
+        assert limits.tasks_max == default.tasks_max
+        assert limits.no_new_privileges is default.no_new_privileges
+        assert limits.memory_swap_max_bytes == default.memory_swap_max_bytes
+
+    def test_none_rejected(self):
+        with pytest.raises(ValueError, match="None"):
+            sl.Limits.from_policy(None)
+
+    def test_wrong_shape_rejected(self):
+        with pytest.raises(ValueError):
+            sl.Limits.from_policy(object())
+        with pytest.raises(ValueError):
+            sl.Limits.from_policy(self._policy(max_memory_mb="512"))
+
+
+class TestParseSystemdBytes:
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            ("1073741824", 1073741824),
+            ("42", 42),
+            ("  256  ", 256),
+            ("infinity", None),
+        ],
+    )
+    def test_valid(self, text, expected):
+        assert sl.parse_systemd_bytes(text) == expected
+
+    @pytest.mark.parametrize(
+        "text",
+        ["", "   ", "-1", "1024M", "1GiB", "abc", "1.5", "Infinity", "infinite"],
+    )
+    def test_invalid(self, text):
+        assert sl.parse_systemd_bytes(text) is None
+
+    def test_non_string_is_invalid(self):
+        for value in (None, 123, 12.5, True):
+            assert sl.parse_systemd_bytes(value) is None
+
+
+class TestParseSystemdUsec:
+    @pytest.mark.parametrize(
+        "text,expected",
+        [
+            ("100000", 100000),
+            ("infinity", None),
+            ("100ms", 100_000),
+            ("500msec", 500_000),
+            ("1s", 1_000_000),
+            ("2sec", 2_000_000),
+            ("1min 40s", 100_000_000),
+            ("1us", 1),
+            ("1usec", 1),
+            ("2h", 7_200_000_000),
+            ("1s 500ms", 1_500_000),
+            ("999ns", 0),
+        ],
+    )
+    def test_valid(self, text, expected):
+        assert sl.parse_systemd_usec(text) == expected
+
+    @pytest.mark.parametrize(
+        "text",
+        ["", "   ", "-5", "1x", "min", "1 min 40", "1s 40", "1.5s", "Infinity", "1s-"],
+    )
+    def test_invalid(self, text):
+        assert sl.parse_systemd_usec(text) is None
+
+    def test_non_string_is_invalid(self):
+        for value in (None, 100000, 1.5, False):
+            assert sl.parse_systemd_usec(value) is None
+
+    @pytest.mark.parametrize(
+        "text",
+        ["1s\n500ms", "1min\n40s", "500ms\n999ms", "1s\r\n500ms"],
+    )
+    def test_multiline_is_invalid(self, text):
+        assert sl.parse_systemd_usec(text) is None
+
+
+class TestExpectedQuotaUsec:
+    @pytest.mark.parametrize(
+        "percent,expected",
+        [(100, 1_000_000), (80, 800_000), (50, 500_000), (1, 10_000)],
+    )
+    def test_expected(self, percent, expected):
+        assert sl.expected_quota_usec(sl.Limits(cpu_quota_percent=percent)) == expected
+
+    def test_matches_systemctl_readback_format(self):
+        """期望值与同单元 `systemctl show` 的典型输出解析值相等（读回比对口径前置）。"""
+        limits = sl.Limits(cpu_quota_percent=50)
+        assert sl.parse_systemd_usec("500ms") == sl.expected_quota_usec(limits)

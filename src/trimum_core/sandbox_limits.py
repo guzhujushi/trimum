@@ -28,8 +28,12 @@ from __future__ import annotations
 import re
 import shutil
 from dataclasses import dataclass
+from math import ceil
 from pathlib import Path
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
+
+if TYPE_CHECKING:
+    from .resource_controller import ResourcePolicy
 
 STATE_SYSTEMD = "systemd"
 STATE_UNSUPPORTED = "unsupported"
@@ -103,6 +107,46 @@ class Limits:
         if "tasks_max" in raw:
             kwargs["tasks_max"] = raw["tasks_max"]
         return cls(**kwargs)
+
+    @classmethod
+    def from_policy(cls, policy: "ResourcePolicy") -> "Limits":
+        """从统一 ``ResourcePolicy`` 派生 ``Limits``（R1-11 契约，纯函数，不派生进程）。
+
+        只读 policy 的两个维度：``limits.max_memory_mb``（MiB）与 ``limits.max_cpu_percent``
+        （单核百分比）；``tasks_max`` / ``no_new_privileges`` 不由 policy 携带，沿用 ``Limits()``
+        内置默认（宽档），swap 同理沿用内置默认 0。
+
+        policy 里的非正值是「无限制」sentinel（R1-11a 语义），回落 ``Limits()`` 默认：
+        **不得把 0 传给 ``__post_init__``**（会当场 ValueError），且 ``CPUQuota=0%`` 没有意义。
+        CPU 百分比向上取整为 int、最小 1（``cpu_quota_percent`` 必须 > 0）。
+
+        不接受 None；policy 形状不对直接 ``ValueError`` 报告（不 try/except 吞掉）。
+        """
+        if policy is None:
+            raise ValueError("Limits.from_policy 不接受 None：请先 resolve_resource_policy 再派生 Limits")
+        policy_limits = getattr(policy, "limits", None)
+        if policy_limits is None:
+            raise ValueError(
+                f"Limits.from_policy 收到的 policy 形状不对（缺 .limits 或 .limits 为 None）: {policy!r}"
+            )
+        max_memory_mb = getattr(policy_limits, "max_memory_mb", None)
+        max_cpu_percent = getattr(policy_limits, "max_cpu_percent", None)
+        for field_name, value in (("max_memory_mb", max_memory_mb), ("max_cpu_percent", max_cpu_percent)):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(
+                    f"Limits.from_policy 收到的 policy.limits.{field_name} 形状不对: {value!r}"
+                    "（必须是数字；非正值 = 该维无限制）"
+                )
+        default = cls()
+        if max_memory_mb > 0:
+            memory_max_bytes = mib_to_bytes(max_memory_mb)
+        else:
+            memory_max_bytes = default.memory_max_bytes
+        if max_cpu_percent > 0:
+            cpu_quota_percent = max(1, ceil(max_cpu_percent))
+        else:
+            cpu_quota_percent = default.cpu_quota_percent
+        return cls(memory_max_bytes=memory_max_bytes, cpu_quota_percent=cpu_quota_percent)
 
 
 @dataclass(frozen=True)
@@ -253,6 +297,10 @@ __all__ = [
     "plan_unit",
     "build_command",
     "parse_size",
+    "mib_to_bytes",
+    "parse_systemd_bytes",
+    "parse_systemd_usec",
+    "expected_quota_usec",
 ]
 
 
@@ -299,3 +347,97 @@ def parse_size(value: object) -> int:
     if value < 0:
         raise ValueError(f"parse_size 无法解析 {value!r}：字节数不能为负")
     return value
+
+
+_MIB_IN_BYTES = 1024 ** 2
+_USEC_PER_SECOND = 1_000_000
+
+# systemd timespan 单位（覆盖 `systemctl show` 的输出文法）：
+# 「单位名 → usec 乘数」全模块唯一一张表，month / year 沿用 systemd 近似（30 / 365 天）。
+_TIMESPAN_UNITS: dict[str, int] = {
+    "us": 1,
+    "usec": 1,
+    "ms": _USEC_PER_SECOND // 1000,
+    "msec": _USEC_PER_SECOND // 1000,
+    "s": _USEC_PER_SECOND,
+    "sec": _USEC_PER_SECOND,
+    "min": 60 * _USEC_PER_SECOND,
+    "h": 60 * 60 * _USEC_PER_SECOND,
+    "hr": 60 * 60 * _USEC_PER_SECOND,
+    "hour": 60 * 60 * _USEC_PER_SECOND,
+    "day": 24 * 60 * 60 * _USEC_PER_SECOND,
+    "week": 7 * 24 * 60 * 60 * _USEC_PER_SECOND,
+    "month": 30 * 24 * 60 * 60 * _USEC_PER_SECOND,
+    "year": 365 * 24 * 60 * 60 * _USEC_PER_SECOND,
+}
+
+
+def mib_to_bytes(value: float) -> int:
+    """MiB → bytes：本模块唯一的 MiB 单位换算点（``Limits.from_policy`` 使用）。"""
+    return int(value * _MIB_IN_BYTES)
+
+
+def parse_systemd_bytes(text: object) -> int | None:
+    """解析 ``systemctl --user show -p MemoryMax`` 的值（纯函数，可单测）。
+
+    * 纯字节整数（``"1073741824"``）→ ``int``；
+    * ``infinity`` → ``None``（无限制）；
+    * 其余一切（带单位、负数、小数、空串、非字符串）→ ``None``。
+    """
+    if isinstance(text, bool) or not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if stripped == "infinity":
+        return None
+    if re.fullmatch(r"\d+", stripped):
+        return int(stripped)
+    return None
+
+
+def parse_systemd_usec(text: object) -> int | None:
+    """解析 ``systemctl --user show -p CPUQuotaPerSecUSec`` 的值 → usec（纯函数，可单测）。
+
+    只认这几种格式（其余一律 ``None``）：
+
+    * ``infinity`` → ``None``（无 quota）；
+    * 纯整数 → 裸 usec（``"100000"``）；
+    * systemd timespan：``<整数><单位>`` 的空白分隔序列（``"100ms"`` / ``"1s"`` /
+      ``"1min 40s"``），单位见 ``_TIMESPAN_UNITS``；序列内的裸数字 token 不接受；
+    * ``ns`` 按 1/1000 向下取整成整 usec；
+    * 内嵌换行（多行输入）→ ``None``。
+    """
+    if isinstance(text, bool) or not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if not stripped:
+        return None
+    if "\n" in stripped or "\r" in stripped:
+        return None
+    if stripped == "infinity":
+        return None
+    if re.fullmatch(r"\d+", stripped):
+        return int(stripped)
+    total = 0
+    for token in stripped.split():
+        match = re.fullmatch(r"(\d+)([A-Za-z]+)", token)
+        if match is None:
+            return None
+        number = int(match.group(1))
+        unit = match.group(2)
+        if unit == "ns":
+            total += number // 1000
+            continue
+        multiplier = _TIMESPAN_UNITS.get(unit)
+        if multiplier is None:
+            return None
+        total += number * multiplier
+    return total
+
+
+def expected_quota_usec(limits: Limits) -> int:
+    """``systemd-run`` 单元的 ``CPUQuotaPerSecUSec`` 读回期望值 = percent/100 * 1_000_000。
+
+    用整数算术（percent * 10_000）避免浮点误差；读回侧拿 ``parse_systemd_usec`` 解析
+    ``systemctl show`` 的实值，与本值比对。
+    """
+    return int(round(limits.cpu_quota_percent * (_USEC_PER_SECOND // 100)))
