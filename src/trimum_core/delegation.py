@@ -123,6 +123,9 @@ class ChildReport:
     unit: Optional[str] = None
     resource_degraded: bool = False
     resource_detail: str = ""
+    # systemd 读回证据（R1-11c 第 2 片）：默认空串；被拒/异常路径不得伪造
+    cpu_max: str = ""
+    memory_max: str = ""
 
 
 @dataclass(frozen=True)
@@ -300,11 +303,15 @@ def default_spawn(
     agents_root: Any = None,
     socket_path: Optional[str] = None,
     timeout: float = 0.0,
+    resource_policy: Any = None,
 ) -> SpawnFn:
     """默认 spawn：真启动子 Agent 进程（延迟 import ``agent_launcher``）。
 
     纯函数测试不经过这里；只有 ``delegate(spawn=None)`` 或显式注入本工厂时才拖起
     进程依赖。
+
+    ``resource_policy``：准入侧解析出的统一 ResourcePolicy（R1-11c 第 2 片），
+    透传给 ``agent_launcher.run_agent(policy=...)``；None = 旧路径，逐字段等价。
     """
 
     async def _spawn(plan: DelegationPlan) -> ChildReport:
@@ -323,6 +330,7 @@ def default_spawn(
             },
             timeout=timeout,
             budget=plan.budget,
+            policy=resource_policy,
         )
         launch = run.launch
         log_path = str((launch.log_path if launch is not None else None) or "")
@@ -335,6 +343,8 @@ def default_spawn(
         resource_detail = f"limits_state={limits_state or 'unknown'}"
         if unit:
             resource_detail += f"; unit={unit}"
+        cpu_max = str(getattr(run, "cpu_max", "") or "")
+        memory_max = str(getattr(run, "memory_max", "") or "")
         evidence = {
             "sandbox": sandbox,
             "seccomp": seccomp,
@@ -342,6 +352,9 @@ def default_spawn(
             "unit": unit,
             "resource_degraded": resource_degraded,
             "resource_detail": resource_detail,
+            # R1-11c 第 2 片：读回证据进 ChildReport（旧键原样保留）
+            "cpu_max": cpu_max,
+            "memory_max": memory_max,
         }
         if run.error:
             return ChildReport(status=STATUS_FAILED, error=run.error, log_path=log_path, **evidence)
@@ -434,9 +447,6 @@ async def delegate(
       自报用量超预算 ⇒ budget_exhausted；其余 ⇒ completed。
     - 除 ``ValueError``（参数错，来自 ``plan_delegation``）外从不抛：整体兜底成 crashed。
     """
-    if spawn is None:
-        spawn = default_spawn()
-
     session = parent_session or request.session_id
 
     plan = plan_delegation(
@@ -454,6 +464,12 @@ async def delegate(
         default_enforcement=default_enforcement,
     )
 
+    if spawn is None:
+        # R1-11c 第 2 片：默认 spawn 必须拿到准入侧解析出的统一 ResourcePolicy
+        # （prepare_delegation 目前不设 resource_policy ⇒ None ⇒ run_agent 走旧路径，
+        # 与旧版 `default_spawn()` 逐字段等价；注入的 spawn 完全不受影响）
+        spawn = default_spawn(resource_policy=admission.resource_policy)
+
     def _attach_runtime(
         result: DelegationResult,
         *,
@@ -461,6 +477,8 @@ async def delegate(
         verified: Optional[bool] = None,
         degraded: bool = False,
         detail: str = "",
+        cpu_max: str = "",
+        memory_max: str = "",
     ) -> DelegationResult:
         return replace(
             result,
@@ -471,6 +489,8 @@ async def delegate(
                 verified=verified,
                 degraded=degraded,
                 detail=detail,
+                cpu_max=cpu_max,
+                memory_max=memory_max,
             ),
         )
 
@@ -498,19 +518,20 @@ async def delegate(
         )
         return _attach_runtime(result)
 
-    # hard 预检（fail-closed）：hard 下拿不到 verified=True 的读回证据时拒绝启动。
+    # hard 预检（fail-closed）：hard 下拿不到 verified=True 的读回证据时，
+    # 语义上由 delegation 归到 FAILED（task.md §一）。
     # 不 spawn、不发任何事件；不许把 hard 伪装成已满足。
     if admission.resource.requires_refusal:
         result = DelegationResult(
             task_id=plan.task_id,
             agent_id=plan.agent_id,
             agent_type=plan.agent_type,
-            status=STATUS_REJECTED,
+            status=STATUS_FAILED,
             reason="resource limits cannot be verified",
             events=(),
             audit=_make_audit(
                 plan,
-                status=STATUS_REJECTED,
+                status=STATUS_FAILED,
                 reason="resource limits cannot be verified",
                 error="",
                 steps_used=None,
@@ -634,6 +655,9 @@ async def delegate(
             verified=None,
             degraded=report.resource_degraded,
             detail=report.resource_detail,
+            # 只透传真读回值（report 没有就是空串），被拒/异常路径不伪造
+            cpu_max=str(getattr(report, "cpu_max", "") or ""),
+            memory_max=str(getattr(report, "memory_max", "") or ""),
         )
     except Exception as exc:  # noqa: BLE001 —— 除 ValueError 外兜底成 crashed
         # 这里兜底 spawn 抛异常 / 事件发送失败等一切运行时异常：子崩溃不影响父

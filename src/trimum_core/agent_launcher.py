@@ -29,7 +29,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from typing import Any, Callable, Iterable, Optional, Sequence
+from typing import Any, Awaitable, Callable, Iterable, Optional, Sequence
 
 from .paths import data_dir, trimum_path, xdg_data_dir
 
@@ -279,6 +279,10 @@ class AgentRun:
     unit: Optional[str] = None
     error: str = ""
     budget_exhausted: bool = False
+    # systemd 读回证据（R1-11c 第 2 片）：「可解析写规范化十进制，否则原值」
+    # （统一走 _readback_value，两字段口径必须一致）；未读回保持空串，不许伪造。
+    cpu_max: str = ""
+    memory_max: str = ""
 
 
 async def _kill_unit(plan: Any, unit: str, signal_name: str) -> None:
@@ -294,6 +298,57 @@ async def _kill_unit(plan: Any, unit: str, signal_name: str) -> None:
         plan, "systemctl", "--user", "kill",
         f"--signal={signal_name}", "--kill-whom=all", unit,
     )
+
+
+def _readback_value(raw: Any, parsed: Optional[int]) -> str:
+    """读回证据值（R1-11c 第 2 片）：可解析写规范化十进制字符串；
+    解析不出（infinity / 坏格式 / 空）保持原值 stripped。
+    ``cpu_max`` / ``memory_max`` 都必须过这**一个**入口（两处口径必须一致）。
+    """
+    if parsed is not None:
+        return str(parsed)
+    return str(raw or "").strip()
+
+
+async def _read_unit_resources(plan: Any, unit: str) -> tuple[str, str]:
+    """默认 systemd 读回：`systemctl --user show -p MemoryMax -p CPUQuotaPerSecUSec --value <unit>`。
+
+    stdout 两行按 -p 顺序（先 MemoryMax bytes，后 CPUQuotaPerSecUSec）；
+    返回 ``(cpu_raw, memory_raw)``。任何失败（spawn 失败 / 非零退出 / 缺行）
+    对应侧返回空串，**从不抛** —— 读回是观测，其失败语义（hard 停单元 /
+    soft 标 unverified）由 ``run_agent`` 决定。
+
+    严格口径：非空行超过 2 行（多余垃圾行）⇒ 视为读回失败，两侧都返回空串
+    （末尾单个换行不产生多余行；只数非空行）。
+    """
+    try:
+        proc = await sandbox_exec.spawn_exec(
+            plan,
+            "systemctl", "--user", "show",
+            "-p", "MemoryMax", "-p", "CPUQuotaPerSecUSec", "--value", unit,
+            stdout=asyncio.subprocess.PIPE,
+        )
+        data = await proc.stdout.read()
+        code = await proc.wait()
+    except Exception as e:  # noqa: BLE001 —— 读回失败不许拖垮运行
+        log.warning("agent_launcher.unit_readback_failed", unit=unit, error=str(e))
+        return "", ""
+    if code != 0:
+        return "", ""
+    lines = [
+        line.strip()
+        for line in data.decode("utf-8", errors="replace").splitlines()
+        if line.strip()
+    ]
+    if len(lines) > 2:
+        log.warning(
+            "agent_launcher.unit_readback_extra_lines",
+            unit=unit, non_empty_lines=len(lines),
+        )
+        return "", ""
+    memory_raw = lines[0] if len(lines) >= 1 else ""
+    cpu_raw = lines[1] if len(lines) >= 2 else ""
+    return cpu_raw, memory_raw
 
 
 async def _read_usage(path: Path) -> tuple[Optional[int], Optional[int], bool]:
@@ -441,6 +496,8 @@ async def run_agent(
     startup_grace: float = STARTUP_GRACE_SECONDS,
     budget: Optional[Any] = None,   # 鸭子类型预算（delegation.Budget 形状）；None = 不按用量叫停
     usage_poll: float = 0.1,        # 预算轮询间隔（秒）；<= 0 时按 0.1 处理
+    policy: Optional[Any] = None,   # R1-11 统一 ResourcePolicy；None = 旧路径（SecurityConfig，逐字段等价）
+    unit_reader: Optional[Callable[[str], Awaitable[tuple[str, str]]]] = None,
 ) -> AgentRun:
     """把子 Agent 拉起来并**看管**：资源上限（cgroup 包装）+ 等待/终止 + 用量回传。
 
@@ -455,6 +512,21 @@ async def run_agent(
 
     **超预算也是「真终止」**（TERM → 宽限 → KILL），``terminated`` 覆盖两种叫停
     （墙钟超时 / 用量超预算）。
+
+    ``policy``（R1-11c 第 2 片）：统一 ResourcePolicy。非 None 时 limits 由
+    ``sandbox_limits.Limits.from_policy`` 派生（不再读 SecurityConfig，不加第三套
+    资源模型）；``enforcement == "hard"`` 是 fail-closed —— systemd 单元不可用
+    （off/unsupported）**不启动**，读回不一致停单元并返回 error。soft 如实降级：
+    读回失败/不一致时保留进程，只把 ``limits_state`` 标成
+    ``systemd-unverified``（**不写** ``error``、不杀进程）。
+    ``unit_reader``：读回注入点，签名 ``async (unit) -> (cpu_raw, memory_raw)``，
+    对应 `systemctl --user show -p CPUQuotaPerSecUSec -p MemoryMax --value` 的
+    原始值（测试不得碰真实 systemd）；None = 默认实现（``launch.plan`` +
+    ``sandbox_exec.spawn_exec`` 派生 `systemctl --user show ... --value`，stdout PIPE）。
+
+    ``limits_state`` 允许口径只有：``systemd``（已读回一致）/
+    ``systemd-unverified``（soft 读回失败）/ ``unsupported`` / ``off`` /
+    ``config-fallback``；不得新增含糊值。
     """
     from . import sandbox_limits
     from .security_config import SecurityConfig
@@ -492,10 +564,16 @@ async def run_agent(
     merged_extra["TRIMUM_AGENT_USAGE_PATH"] = str(usage_path)
     env = build_agent_env(agent_id, agent_type, socket_path, merged_extra)
 
-    # 2) 资源上限：limits 缺省时从 SecurityConfig 解析，失败退回默认（不许崩）
+    # 2) 资源上限：显式 policy（R1-11）由统一 ResourcePolicy 派生（唯一入口，
+    #    不加第三套资源模型）；policy 为 None = 旧路径：limits 缺省时从
+    #    SecurityConfig 解析，失败退回默认（不许崩）
     limits_state = ""
     unit: Optional[str] = None
-    if limits is None:
+    hard = False
+    if policy is not None:
+        limits = sandbox_limits.Limits.from_policy(policy)
+        hard = policy.enforcement == "hard"
+    elif limits is None:
         limits = sandbox_limits.Limits()
         try:
             limits = sandbox_limits.Limits.from_mapping(SecurityConfig().get_limits())
@@ -534,6 +612,27 @@ async def run_agent(
     else:
         limits_state = "off"
         unit = None
+
+    # 3.5) hard 闸门：hard 策略但拿不到 systemd 单元（off/unsupported）⇒
+    #      没有 exec 前保证，**不启动**（fail-closed，不许静默降级）；
+    #      soft 在 off/unsupported 保持旧行为（如实降级：limits_state 维持
+    #      off/unsupported，照常启动）
+    if hard and limits_state != sandbox_limits.STATE_SYSTEMD:
+        err = (
+            f"resource enforcement hard requires systemd unit "
+            f"(limits_state={limits_state or 'unknown'}); refusing to start"
+        )
+        log.warning(
+            "agent_launcher.hard_requires_systemd",
+            agent_id=agent_id, limits_state=limits_state,
+        )
+        return AgentRun(
+            launch=LaunchResult(error=err),
+            error=err,
+            usage_path=usage_path,
+            limits_state=limits_state,
+            unit=unit,
+        )
 
     # 4) 启动：复用 launch_agent（S2 唯一派生点在这里），不再自己 plan_for / spawn
     # usage 目录必须在施沙箱（fork）前存在，并显式加进写面（Landlock 写面之外写不了 usage.json）
@@ -577,6 +676,69 @@ async def run_agent(
         launch=launch,
         usage_path=usage_path, limits_state=limits_state, unit=unit,
     )
+
+    # 4.5) systemd 读回（仅 policy 路径）：把单元资源属性读回成证据。
+    #      hard：缺失/不一致 ⇒ 停单元并返回 error（不许把失败伪装成成功）；
+    #      soft：缺失/不一致 ⇒ 保留进程，只标 limits_state=systemd-unverified
+    #      （不写 error、不杀进程 —— error 会让 delegation 判 FAILED）
+    cpu_max = ""
+    memory_max = ""
+    if policy is not None and unit and limits_state == sandbox_limits.STATE_SYSTEMD:
+        async def _default_reader(unit_name: str) -> tuple[str, str]:
+            return await _read_unit_resources(launch.plan, unit_name)
+
+        reader = unit_reader or _default_reader
+        try:
+            cpu_raw, memory_raw = await reader(unit)
+        except Exception as e:  # noqa: BLE001 —— 读回是观测，不许拖垮运行
+            log.warning(
+                "agent_launcher.unit_readback_failed",
+                agent_id=agent_id, unit=unit, error=str(e),
+            )
+            cpu_raw, memory_raw = "", ""
+        cpu_raw = str(cpu_raw or "").strip()
+        memory_raw = str(memory_raw or "").strip()
+        memory_bytes = sandbox_limits.parse_systemd_bytes(memory_raw)
+        quota_usec = sandbox_limits.parse_systemd_usec(cpu_raw)
+        # 两字段同一入口：可解析写规范化十进制，否则原值（如实）
+        cpu_max = _readback_value(cpu_raw, quota_usec)
+        memory_max = _readback_value(memory_raw, memory_bytes)
+        memory_ok = memory_bytes == limits.memory_max_bytes
+        quota_ok = quota_usec == sandbox_limits.expected_quota_usec(limits)
+        if memory_ok and quota_ok:
+            log.info(
+                "agent_launcher.unit_readback_ok",
+                agent_id=agent_id, unit=unit,
+                cpu_max=cpu_max, memory_max=memory_max,
+            )
+        elif hard:
+            err = (
+                "resource readback mismatch: "
+                f"memory_max={memory_raw or '<unreadable>'} "
+                f"(expected {limits.memory_max_bytes} bytes), "
+                f"cpu_quota={cpu_raw or '<unreadable>'} "
+                f"(expected {sandbox_limits.expected_quota_usec(limits)} usec)"
+            )
+            log.warning(
+                "agent_launcher.hard_readback_mismatch",
+                agent_id=agent_id, unit=unit, error=err,
+            )
+            await _terminate_via(launch.plan, unit, process, killer, terminate_grace)
+            run.cpu_max = cpu_max
+            run.memory_max = memory_max
+            run.returncode = process.returncode
+            run.error = err
+            return run
+        else:
+            limits_state = "systemd-unverified"
+            run.limits_state = limits_state
+            log.warning(
+                "agent_launcher.soft_readback_unverified",
+                agent_id=agent_id, unit=unit,
+                cpu_max=cpu_max, memory_max=memory_max,
+            )
+    run.cpu_max = cpu_max
+    run.memory_max = memory_max
 
     # 5) 等待与终止：墙钟超时 + 用量超预算（两条都真叫停）
     async def _stop() -> None:
@@ -624,13 +786,22 @@ async def _terminate_via(
 
     ``unit`` 非空 ⇒ 信号走 ``systemctl --user kill``（``killer`` 注入只用于单测）；
     ``unit`` 为空或 ``plan`` 缺失 ⇒ 走现有 ``process.terminate()`` / ``process.kill()``。
+
+    killer / 默认 kill 抛异常只记 warning、不冒出 ``run_agent``：吞掉后继续走
+    ``wait_for(process.wait(), grace)`` 流程（TERM 失败仍会进 KILL 重试）。
     """
     for signal_name in ("TERM", "KILL"):
         if unit and plan is not None:
-            if killer is not None:
-                await killer(unit, signal_name)
-            else:
-                await _kill_unit(plan, unit, signal_name)
+            try:
+                if killer is not None:
+                    await killer(unit, signal_name)
+                else:
+                    await _kill_unit(plan, unit, signal_name)
+            except Exception as e:  # noqa: BLE001 —— killer 失败不许冒出 run_agent
+                log.warning(
+                    "agent_launcher.unit_terminate_failed",
+                    unit=unit, signal=signal_name, error=str(e),
+                )
         else:
             try:
                 if signal_name == "TERM":

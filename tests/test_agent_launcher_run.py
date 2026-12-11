@@ -700,3 +700,338 @@ class TestLaunchErrorNoProcess:
         assert run.error == "agent script not found: demo"
         assert run.terminated is False
         assert run.timed_out is False
+
+
+# ---------- R1-11c 第 2 片：统一 ResourcePolicy（systemd-run 入口，读回成证据） ----------
+
+
+def _policy(enforcement, **limit_kwargs):
+    """构造真 ResourcePolicy（唯一资源模型，不另搓鸭子类型）。"""
+    from trimum_core import resource_controller
+
+    return resource_controller.ResourcePolicy(
+        enforcement=enforcement,
+        limits=resource_controller.ResourceLimits(**limit_kwargs),
+    )
+
+
+class TestResourcePolicyGate:
+    """hard/soft × systemd 可用性：hard 保证不了就不启动；soft 如实降级。"""
+
+    @pytest.mark.asyncio
+    async def test_soft_unsupported_still_starts(self, tmp_path):
+        write_agent(tmp_path, "demo", USAGE_WRITER)
+        run = await run_agent(
+            "rp1", "demo", base=tmp_path, cgroup=True,
+            systemd_ok=False, startup_grace=0, policy=_policy("soft"),
+        )
+        # soft 在 unsupported：仍按旧行为启动（如实降级），无 error、不伪造读回
+        assert run.error == ""
+        assert run.limits_state == "unsupported"
+        assert run.unit is None
+        assert run.usage_reported is True
+        assert run.cpu_max == ""
+        assert run.memory_max == ""
+
+    @pytest.mark.asyncio
+    async def test_hard_unsupported_refuses_to_start(self, tmp_path, monkeypatch):
+        write_agent(tmp_path, "demo", USAGE_WRITER)
+        started = []
+        real_launch = agent_launcher.launch_agent
+
+        async def spy_launch(*args, **kwargs):
+            started.append(1)
+            return await real_launch(*args, **kwargs)
+
+        monkeypatch.setattr(agent_launcher, "launch_agent", spy_launch)
+
+        run = await run_agent(
+            "rp2", "demo", base=tmp_path, cgroup=True,
+            systemd_ok=False, startup_grace=0, policy=_policy("hard"),
+        )
+        # hard + unsupported ⇒ 不启动（连 launch_agent 都不进）
+        assert started == []
+        assert "resource enforcement hard requires systemd unit" in run.error
+        assert run.limits_state == "unsupported"
+        assert run.cpu_max == ""
+        assert run.memory_max == ""
+
+    @pytest.mark.asyncio
+    async def test_hard_off_refuses_to_start(self, tmp_path):
+        write_agent(tmp_path, "demo", USAGE_WRITER)
+        run = await run_agent(
+            "rp3", "demo", base=tmp_path, cgroup=False,
+            startup_grace=0, policy=_policy("hard"),
+        )
+        assert "resource enforcement hard requires systemd unit" in run.error
+        assert run.limits_state == "off"
+        assert run.cpu_max == ""
+        assert run.memory_max == ""
+
+    @pytest.mark.asyncio
+    async def test_no_policy_old_path_unchanged(self, tmp_path):
+        """不传 policy 的旧调用逐字段等价：不读回、新字段空串。"""
+        write_agent(tmp_path, "demo", USAGE_WRITER)
+        run = await run_agent("rp4", "demo", base=tmp_path, cgroup=False, startup_grace=0)
+        assert run.error == ""
+        assert run.limits_state == "off"
+        assert run.cpu_max == ""
+        assert run.memory_max == ""
+
+
+class TestSystemdReadback:
+    """systemd 路径读回：注入 unit_reader 不碰真实 systemd；默认实现经
+    spawn_exec 派生 `systemctl --user show ... --value`（spy 拦截、假输出）。"""
+
+    @pytest.fixture()
+    def spawn_spy(self, monkeypatch):
+        """拦 spawn_exec：systemd-run 包装 argv ⇒ 真派生 agent 本体（短命脚本）；
+        systemctl argv ⇒ 记录 argv/kwargs 并返回带 show_payload 输出的假进程。"""
+        from trimum_core import sandbox_exec
+
+        class _FakeStream:
+            def __init__(self, data):
+                self._data = data
+
+            async def read(self):
+                return self._data
+
+        class _FakeProc:
+            def __init__(self, data):
+                self.pid = os.getpid()
+                self.returncode = 0
+                self.stdout = _FakeStream(data)
+
+            async def wait(self):
+                return 0
+
+        state = {
+            "agent_argv": [],
+            "systemctl_calls": [],
+            "show_payload": b"",
+        }
+        real_spawn = sandbox_exec.spawn_exec
+
+        async def spy(plan, *argv, **kwargs):
+            argv = list(argv)
+            if argv and argv[0] == "systemd-run":
+                state["agent_argv"].append(argv)
+                inner = argv[argv.index("--") + 1:]
+                tail = inner[inner.index("--") + 1:]
+                return await real_spawn(plan, *tail, **kwargs)
+            if argv and argv[0] == "systemctl":
+                state["systemctl_calls"].append((list(argv), dict(kwargs)))
+                return _FakeProc(state["show_payload"])
+            return await real_spawn(plan, *argv, **kwargs)
+
+        monkeypatch.setattr(sandbox_exec, "spawn_exec", spy)
+        return state
+
+    @pytest.mark.asyncio
+    async def test_injected_reader_consistent(self, tmp_path, spawn_spy):
+        write_agent(tmp_path, "worker", NO_USAGE)
+        unit = sandbox_limits.unit_name("worker")
+        policy = _policy("soft", max_cpu_percent=80.0, max_memory_mb=512.0)
+        limits = sandbox_limits.Limits.from_policy(policy)
+        seen = []
+
+        async def fake_reader(unit_name):
+            seen.append(unit_name)
+            return (
+                str(sandbox_limits.expected_quota_usec(limits)),
+                str(limits.memory_max_bytes),
+            )
+
+        run = await run_agent(
+            "rs1", "worker", base=tmp_path, cgroup=True, systemd_ok=True,
+            startup_grace=0, policy=policy, unit_reader=fake_reader,
+        )
+        assert seen == [unit]
+        assert spawn_spy["systemctl_calls"] == [], "注入 unit_reader ⇒ 不派生默认 systemctl"
+        # 读回一致 ⇒ cpu_max/memory_max 填充、limits_state=systemd
+        assert run.error == ""
+        assert run.limits_state == "systemd"
+        assert run.unit == unit
+        assert run.cpu_max == str(sandbox_limits.expected_quota_usec(limits))
+        assert run.memory_max == str(limits.memory_max_bytes)
+
+    @pytest.mark.asyncio
+    async def test_hard_mismatch_kills_unit(self, tmp_path, spawn_spy):
+        write_agent(tmp_path, "worker", NO_USAGE)
+        unit = sandbox_limits.unit_name("worker")
+        policy = _policy("hard", max_cpu_percent=80.0, max_memory_mb=512.0)
+
+        async def bad_reader(unit_name):
+            return "0", "1"  # 两维都不一致
+
+        kill_calls = []
+
+        async def fake_killer(unit_name, signal_name):
+            kill_calls.append((unit_name, signal_name))
+
+        run = await run_agent(
+            "rs2", "worker", base=tmp_path, cgroup=True, systemd_ok=True,
+            startup_grace=0, policy=policy, unit_reader=bad_reader,
+            killer=fake_killer,
+        )
+        # hard 读回不一致 ⇒ killer 被调（停单元）且返回 error，不伪装成功
+        assert kill_calls, "hard 不一致必须调 killer 停单元"
+        assert all(u == unit for u, _ in kill_calls)
+        assert kill_calls[0][1] == "TERM"
+        assert run.error
+        assert "resource readback mismatch" in run.error
+        assert run.limits_state == "systemd"
+        # 证据 = 实际读回值（不伪造、不清空）
+        assert run.cpu_max == "0"
+        assert run.memory_max == "1"
+        assert run.terminated is False
+        assert run.timed_out is False
+
+    @pytest.mark.asyncio
+    async def test_hard_mismatch_killer_raises_still_returns_error(self, tmp_path, spawn_spy):
+        """hard 不一致 + killer 抛异常 ⇒ 异常不许冒出 run_agent，仍返回带 error 的 AgentRun。"""
+        write_agent(tmp_path, "worker", NO_USAGE)
+        unit = sandbox_limits.unit_name("worker")
+        policy = _policy("hard", max_cpu_percent=80.0, max_memory_mb=512.0)
+
+        async def bad_reader(unit_name):
+            return "0", "1"  # 两维都不一致
+
+        boom_calls = []
+
+        async def boom_killer(unit_name, signal_name):
+            boom_calls.append((unit_name, signal_name))
+            raise RuntimeError("killer exploded")
+
+        run = await run_agent(
+            "rs7", "worker", base=tmp_path, cgroup=True, systemd_ok=True,
+            startup_grace=0, policy=policy, unit_reader=bad_reader,
+            killer=boom_killer,
+        )
+        # killer 异常被吞（记 warning）：killer 调过、run_agent 返回 error 而不是抛
+        assert boom_calls, "hard 不一致必须调 killer 停单元"
+        assert all(u == unit for u, _ in boom_calls)
+        assert run.error
+        assert "resource readback mismatch" in run.error
+        # 证据 = 实际读回值（不伪造、不清空）
+        assert run.cpu_max == "0"
+        assert run.memory_max == "1"
+
+    @pytest.mark.asyncio
+    async def test_soft_mismatch_keeps_process(self, tmp_path, spawn_spy):
+        write_agent(tmp_path, "worker", NO_USAGE)
+        unit = sandbox_limits.unit_name("worker")
+        policy = _policy("soft", max_cpu_percent=80.0, max_memory_mb=512.0)
+
+        async def bad_reader(unit_name):
+            return "0", "1"
+
+        kill_calls = []
+
+        async def fake_killer(unit_name, signal_name):
+            kill_calls.append((unit_name, signal_name))
+
+        run = await run_agent(
+            "rs3", "worker", base=tmp_path, cgroup=True, systemd_ok=True,
+            startup_grace=0, policy=policy, unit_reader=bad_reader,
+            killer=fake_killer,
+        )
+        # soft 读回不一致：保留进程、不写 error（delegation 不得判 FAILED）、不杀
+        assert run.error == ""
+        assert run.limits_state == "systemd-unverified"
+        assert kill_calls == []
+        assert run.cpu_max == "0"
+        assert run.memory_max == "1"
+        assert run.returncode == 0
+
+    @pytest.mark.asyncio
+    async def test_default_reader_systemctl_argv(self, tmp_path, spawn_spy):
+        """默认实现：`systemctl --user show -p MemoryMax -p CPUQuotaPerSecUSec --value`，stdout PIPE。"""
+        write_agent(tmp_path, "worker", NO_USAGE)
+        unit = sandbox_limits.unit_name("worker")
+        policy = _policy("soft", max_cpu_percent=80.0, max_memory_mb=512.0)
+        limits = sandbox_limits.Limits.from_policy(policy)
+        spawn_spy["show_payload"] = (
+            f"{limits.memory_max_bytes}\n{limits.cpu_quota_percent * 10000}\n".encode()
+        )
+
+        run = await run_agent(
+            "rs4", "worker", base=tmp_path, cgroup=True, systemd_ok=True,
+            startup_grace=0, policy=policy,
+        )
+        calls = spawn_spy["systemctl_calls"]
+        assert len(calls) == 1
+        argv, kwargs = calls[0]
+        assert argv == [
+            "systemctl", "--user", "show",
+            "-p", "MemoryMax", "-p", "CPUQuotaPerSecUSec", "--value", unit,
+        ]
+        assert kwargs.get("stdout") is asyncio.subprocess.PIPE
+        # 读回一致 ⇒ limits_state=systemd、证据 = 规范化十进制
+        assert run.error == ""
+        assert run.limits_state == "systemd"
+        assert run.cpu_max == str(sandbox_limits.expected_quota_usec(limits))
+        assert run.memory_max == str(limits.memory_max_bytes)
+        assert run.returncode == 0
+
+    @pytest.mark.asyncio
+    async def test_default_reader_timespan_normalized(self, tmp_path, spawn_spy):
+        """systemd timespan（800ms）读回必须归一成十进制（与 memory 字段同口径）。"""
+        write_agent(tmp_path, "worker", NO_USAGE)
+        policy = _policy("soft", max_cpu_percent=80.0, max_memory_mb=512.0)
+        limits = sandbox_limits.Limits.from_policy(policy)
+        spawn_spy["show_payload"] = f"{limits.memory_max_bytes}\n800ms\n".encode()
+
+        run = await run_agent(
+            "rs5", "worker", base=tmp_path, cgroup=True, systemd_ok=True,
+            startup_grace=0, policy=policy,
+        )
+        assert run.limits_state == "systemd"
+        assert run.cpu_max == "800000"
+        assert run.memory_max == str(limits.memory_max_bytes)
+
+    @pytest.mark.asyncio
+    async def test_default_reader_infinity_soft_unverified(self, tmp_path, spawn_spy):
+        """infinity = 无限制 ⇒ 解析 None ⇒ soft 标 unverified，证据保持原值。"""
+        write_agent(tmp_path, "worker", NO_USAGE)
+        spawn_spy["show_payload"] = b"infinity\ninfinity\n"
+
+        run = await run_agent(
+            "rs6", "worker", base=tmp_path, cgroup=True, systemd_ok=True,
+            startup_grace=0, policy=_policy("soft"),
+        )
+        assert run.error == ""
+        assert run.limits_state == "systemd-unverified"
+        assert run.cpu_max == "infinity"
+        assert run.memory_max == "infinity"
+
+    @pytest.mark.asyncio
+    async def test_default_reader_extra_garbage_line_hard_fails(self, tmp_path, spawn_spy):
+        """读回输出多于 2 个非空行（第三行垃圾）⇒ 视为读回失败：hard 必须 error，soft 标 unverified，不崩溃。"""
+        write_agent(tmp_path, "worker", NO_USAGE)
+        policy = _policy("hard", max_cpu_percent=80.0, max_memory_mb=512.0)
+        limits = sandbox_limits.Limits.from_policy(policy)
+        spawn_spy["show_payload"] = (
+            f"{limits.memory_max_bytes}\n{limits.cpu_quota_percent * 10000}\nGARBAGE EXTRA\n".encode()
+        )
+
+        run = await run_agent(
+            "rs8", "worker", base=tmp_path, cgroup=True, systemd_ok=True,
+            startup_grace=0, policy=policy,
+        )
+        # 多余垃圾行 ⇒ 读回失败（两侧空）⇒ hard mismatch ⇒ error，不伪造证据
+        assert run.error
+        assert "resource readback mismatch" in run.error
+        assert run.cpu_max == ""
+        assert run.memory_max == ""
+
+        soft_run = await run_agent(
+            "rs8b", "worker", base=tmp_path, cgroup=True, systemd_ok=True,
+            startup_grace=0,
+            policy=_policy("soft", max_cpu_percent=80.0, max_memory_mb=512.0),
+        )
+        # 同一份读回在 soft 下：标 unverified、不写 error、不崩溃
+        assert soft_run.error == ""
+        assert soft_run.limits_state == "systemd-unverified"
+        assert soft_run.cpu_max == ""
+        assert soft_run.memory_max == ""

@@ -744,25 +744,25 @@ class TestRuntimeContractWiring:
             calls.append(p)
             return delegation.ChildReport()
 
-        # hard 下拿不到 verified=True 读回证据 ⇒ fail-closed 拒绝
+        # hard 下拿不到 verified=True 读回证据 ⇒ fail-closed，delegation 归到 FAILED
         result = await delegation.delegate(
             parent_caps(["*"]), task("x"), spawn=fake_spawn, bus=bus,
             default_enforcement="hard",
         )
         assert calls == []
-        assert result.status == delegation.STATUS_REJECTED
+        assert result.status == delegation.STATUS_FAILED
         assert result.events == ()
         assert result.reason == "resource limits cannot be verified"
         rt = result.runtime
         assert rt is not None
-        assert rt.status is runtime_contract.RuntimeStatus.DENIED
-        assert rt.policy.outcome is runtime_contract.PolicyOutcome.DENY
-        assert rt.policy.reason == "resource limits cannot be verified"
+        assert rt.status is runtime_contract.RuntimeStatus.FAILED
+        assert rt.policy.outcome is runtime_contract.PolicyOutcome.ALLOW
+        assert rt.policy.reason == "delegation admitted"
         assert rt.resource.enforcement == "hard"
         assert rt.resource.verified is None
         assert rt.resource.requires_refusal is True
-        assert rt.failure_class is runtime_contract.RuntimeFailureClass.NONE
-        assert rt.failure_stage is runtime_contract.RuntimeFailureStage.NONE
+        assert rt.failure_class is runtime_contract.RuntimeFailureClass.EXECUTION
+        assert rt.failure_stage is runtime_contract.RuntimeFailureStage.EXECUTION
 
     @pytest.mark.asyncio
     async def test_t7_soft_off_degraded(self, monkeypatch):
@@ -855,3 +855,144 @@ class TestRuntimeContractWiring:
         assert cr.pid is None
         assert cr.log_path == ""
         assert cr.usage_reported is None
+
+
+# ---------- R1-11c 第 2 片：delegation 侧接同一套 ResourcePolicy（只追加） ----------
+
+
+class TestResourcePolicyWiring:
+    """spawn=None 时 default_spawn 拿准入侧 policy；注入 spawn 不解析不覆盖；
+    ChildReport 读回值 → DelegationResult.runtime.resource。"""
+
+    @pytest.mark.asyncio
+    async def test_spawn_none_passes_admission_policy(self, monkeypatch):
+        from trimum_core import runtime_adapter
+
+        captured: dict = {}
+        used_admissions: list = []
+        real_prepare = delegation.prepare_delegation
+
+        def spy_prepare(*args, **kwargs):
+            admission = real_prepare(*args, **kwargs)
+            used_admissions.append(admission)
+            return admission
+
+        monkeypatch.setattr(delegation, "prepare_delegation", spy_prepare)
+
+        def spy_default_spawn(**kwargs):
+            captured.update(kwargs)
+
+            async def _spawn(plan):
+                return delegation.ChildReport()
+
+            return _spawn
+
+        monkeypatch.setattr(delegation, "default_spawn", spy_default_spawn)
+
+        result = await delegation.delegate(
+            parent_caps(["*"]), task("x"), bus=None, default_enforcement="soft"
+        )
+        assert result.status == delegation.STATUS_COMPLETED
+        # 只在 admission 之后调一次 default_spawn，且原样收到 admission.resource_policy
+        # （同一对象、不另建：prepare_delegation 解析出的 policy 直达 run_agent）
+        assert len(used_admissions) == 1, "delegate 必须恰好走一次 prepare_delegation 准入"
+        assert set(captured.keys()) == {"resource_policy"}
+        assert captured["resource_policy"] is not None
+        assert captured["resource_policy"] is used_admissions[-1].resource_policy
+        expected_admission = runtime_adapter.prepare_delegation(
+            delegation.plan_delegation(parent_caps(["*"]), task("x")),
+            default_enforcement="soft",
+        )
+        assert captured["resource_policy"] == expected_admission.resource_policy
+
+    @pytest.mark.asyncio
+    async def test_injected_spawn_not_touched(self, monkeypatch):
+        """注入 spawn 时：不许解析 policy、不许覆盖（default_spawn 一次都不调）。"""
+        touched = []
+
+        def spy_default_spawn(**kwargs):
+            touched.append(kwargs)
+            raise AssertionError("注入 spawn 时 default_spawn 不该被调用")
+
+        monkeypatch.setattr(delegation, "default_spawn", spy_default_spawn)
+
+        async def injected(plan):
+            return delegation.ChildReport()
+
+        result = await delegation.delegate(
+            parent_caps(["*"]), task("x"), spawn=injected, bus=None
+        )
+        assert result.status == delegation.STATUS_COMPLETED
+        assert touched == []
+
+    @pytest.mark.asyncio
+    async def test_child_report_readback_into_runtime_resource(self):
+        async def fake_spawn(plan):
+            return delegation.ChildReport(
+                status="completed",
+                limits_state="systemd",
+                unit="trimum-agent-t.service",
+                cpu_max="800000",
+                memory_max="536870912",
+            )
+
+        result = await delegation.delegate(
+            parent_caps(["*"]), task("x"), spawn=fake_spawn, bus=None
+        )
+        assert result.status == delegation.STATUS_COMPLETED
+        rt = result.runtime
+        assert rt is not None
+        assert rt.resource.cpu_max == "800000"
+        assert rt.resource.memory_max == "536870912"
+
+    @pytest.mark.asyncio
+    async def test_old_child_report_defaults_empty_readback(self):
+        """旧 ChildReport 不传新字段 ⇒ runtime.resource 对应字段是空串，不许伪造。"""
+        async def fake_spawn(plan):
+            return delegation.ChildReport(status="completed")
+
+        result = await delegation.delegate(
+            parent_caps(["*"]), task("x"), spawn=fake_spawn, bus=None
+        )
+        assert result.runtime.resource.cpu_max == ""
+        assert result.runtime.resource.memory_max == ""
+
+    @pytest.mark.asyncio
+    async def test_default_spawn_passes_policy_and_keeps_old_evidence(self, monkeypatch):
+        import trimum_core.agent_launcher as agent_launcher
+
+        captured = []
+
+        async def fake_run_agent(*args, **kwargs):
+            captured.append(kwargs)
+            return agent_launcher.AgentRun(
+                launch=agent_launcher.LaunchResult(
+                    pid=11,
+                    sandbox="off",
+                    log_path=Path("/tmp/r11c.log"),
+                ),
+                limits_state="systemd",
+                unit="trimum-agent-r11c.service",
+                cpu_max="800000",
+                memory_max="536870912",
+            )
+
+        monkeypatch.setattr(agent_launcher, "run_agent", fake_run_agent)
+        marker = object()
+        plan = delegation.plan_delegation(parent_caps(["*"]), task("x"))
+
+        report = await delegation.default_spawn(resource_policy=marker)(plan)
+        assert captured[0]["policy"] is marker
+        assert report.cpu_max == "800000"
+        assert report.memory_max == "536870912"
+        # 旧 evidence 键保留
+        assert report.limits_state == "systemd"
+        assert report.unit == "trimum-agent-r11c.service"
+        assert report.sandbox == "off"
+        assert report.resource_degraded is False
+
+        report2 = await delegation.default_spawn()(plan)
+        # 缺省 resource_policy ⇒ None（旧路径）
+        assert captured[1]["policy"] is None
+        assert report2.cpu_max == "800000"
+        assert report2.memory_max == "536870912"

@@ -281,10 +281,16 @@ def prepare_delegation(
             reason=str(getattr(plan, "reason", "") or ""),
             source=src,
         )
-    resource = _resource_decision_from_config(
+    resource_policy = _resolve_policy_for_config(
         resource_config, default_enforcement, manager_config
     )
-    return AgentRuntimeAdmission(request=contract, policy=policy, resource=resource)
+    resource = _resource_decision_from_policy(resource_policy)
+    return AgentRuntimeAdmission(
+        request=contract,
+        policy=policy,
+        resource=resource,
+        resource_policy=resource_policy,
+    )
 
 
 def sandbox_state_from_launch(launch: Any, *, detail: str = "") -> SandboxState:
