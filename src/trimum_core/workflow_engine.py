@@ -750,6 +750,16 @@ class WorkflowEngine:
             confirm_required=node.config.get("confirm", False),
             confirm_prompt=node.config.get("confirm_prompt", ""),
             timeout_seconds=node.timeout_seconds,
+            resource_limits=(
+                node.config["resource_limits"]
+                if isinstance(node.config.get("resource_limits"), dict)
+                else {}
+            ),
+            resource_enforcement=(
+                node.config["resource_enforcement"]
+                if isinstance(node.config.get("resource_enforcement"), str)
+                else ""
+            ),
         )
 
         # ── 订阅 Agent 完成/失败事件 ──

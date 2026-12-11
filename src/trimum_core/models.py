@@ -809,6 +809,9 @@ class WorkflowDriverCommand(BaseModel):
     confirm_required: bool = False
     confirm_prompt: str = ""
     timeout_seconds: float = 120.0
+    # R1-11c: 资源策略透传（Driver 不解析，由 AgentManager.prepare_spawn 统一解析）
+    resource_limits: dict[str, Any] = Field(default_factory=dict)
+    resource_enforcement: str = ""
 
 
 class WorkflowDriverCallback(BaseModel):

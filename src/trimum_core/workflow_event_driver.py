@@ -394,10 +394,17 @@ class WorkflowEventDriver:
             env["TRIMUM_GO_EVENT"] = f"agent.{cmd.wf_id}.{cmd.node_id}.go"
 
         agent_id = f"{cmd.wf_id}__{cmd.node_id}"
+        spawn_config: dict[str, Any] = {"env": env}
+        # R1-11c: 资源策略只透传不解析（AgentManager.spawn -> prepare_spawn 统一解析）；
+        # 空值不加，保证旧调用 SpawnRequest.config 逐字段等价。
+        if cmd.resource_limits:
+            spawn_config["resource_limits"] = dict(cmd.resource_limits)
+        if cmd.resource_enforcement:
+            spawn_config["resource_enforcement"] = cmd.resource_enforcement
         request = SpawnRequest(
             agent_type=cmd.agent_type,
             agent_id=agent_id,
-            config={"env": env},
+            config=spawn_config,
         )
         resp = await self.agent_manager.spawn(request)
 

@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from trimum_core import threat_workflows  # noqa: E402
 from trimum_core.event_bus import EventBus  # noqa: E402
-from trimum_core.models import ExecuteResponse, SourceType  # noqa: E402
+from trimum_core.models import ExecuteResponse, SourceType, SystemEvent  # noqa: E402
 from trimum_core.workflow_engine import WorkflowDefV2  # noqa: E402
 from trimum_core.workflow_runtime import (  # noqa: E402
     REVIEW_AGENT,
@@ -829,3 +829,96 @@ async def test_shell_node_tolerates_gateway_response_without_runtime_field():
     assert result["runtime"] is None
     assert result["success"] is True
     assert result["command"] == "echo hello"
+
+
+# ── R1-11c: workflow_engine 构造 WorkflowDriverCommand 时的资源字段透传 ──
+
+
+class _FakeAgentDriver:
+    """记录 cmd，立即发布完成事件，不派生进程。"""
+
+    def __init__(self, bus):
+        self._bus = bus
+        self.cmds = []
+
+    async def _handle_start_agent(self, cmd):
+        self.cmds.append(cmd)
+        await self._bus.publish(
+            SystemEvent(
+                event_type="task.node.completed",
+                source="fake.driver",
+                payload={
+                    "wf_id": cmd.wf_id,
+                    "node_id": cmd.node_id,
+                    "status": "completed",
+                    "result": "done",
+                    "output_data": {},
+                    "error": "",
+                },
+            )
+        )
+        return {"agent_id": "fake-agent", "status": "ok", "message": ""}
+
+
+def _agent_node(config):
+    from trimum_core.workflow_engine import NodeDefinition
+
+    return NodeDefinition(id="n1", config=config)
+
+
+@pytest.mark.asyncio
+async def test_engine_copies_resource_fields_from_node_config():
+    from trimum_core.workflow_engine import WorkflowEngine
+
+    bus = EventBus()
+    driver = _FakeAgentDriver(bus)
+    engine = WorkflowEngine(bus, driver=driver)
+    node = _agent_node(
+        {
+            "agent_type": "codex",
+            "resource_limits": {"memory_max_mb": 512},
+            "resource_enforcement": "hard",
+        }
+    )
+    await engine._handle_agent_node("wf-1", node, {})
+
+    assert len(driver.cmds) == 1
+    cmd = driver.cmds[0]
+    assert cmd.resource_limits == {"memory_max_mb": 512}
+    assert cmd.resource_enforcement == "hard"
+
+
+@pytest.mark.asyncio
+async def test_engine_drops_non_dict_non_str_resource_fields():
+    from trimum_core.workflow_engine import WorkflowEngine
+
+    bus = EventBus()
+    driver = _FakeAgentDriver(bus)
+    engine = WorkflowEngine(bus, driver=driver)
+    node = _agent_node(
+        {
+            "agent_type": "codex",
+            "resource_limits": "512MB",  # 非 dict → 静默丢弃
+            "resource_enforcement": 5,   # 非 str → 静默丢弃
+        }
+    )
+    await engine._handle_agent_node("wf-1", node, {})
+
+    cmd = driver.cmds[0]
+    assert cmd.resource_limits == {}
+    assert cmd.resource_enforcement == ""
+
+
+@pytest.mark.asyncio
+async def test_engine_no_resource_fields_in_node_config():
+    from trimum_core.workflow_engine import WorkflowEngine
+
+    bus = EventBus()
+    driver = _FakeAgentDriver(bus)
+    engine = WorkflowEngine(bus, driver=driver)
+    node = _agent_node({"agent_type": "codex"})
+    await engine._handle_agent_node("wf-1", node, {})
+
+    cmd = driver.cmds[0]
+    assert cmd.resource_limits == {}
+    assert cmd.resource_enforcement == ""
