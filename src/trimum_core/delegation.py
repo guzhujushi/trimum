@@ -642,12 +642,23 @@ async def delegate(
                 parent_session=session,
             ),
         )
+        detail = str(getattr(report, "resource_detail", "") or "")
+        # hard 未验证经 spawn 失败（第 1 张新语义）：spawn 以 failure_stage=
+        # "resource" 明确报告资源失败但 resource_detail 为空时，回退为 spawn
+        # 给出的 error/reason（含资源原因），契约 detail 不留空；
+        # 其余路径 detail 语义不变。
+        if (
+            not detail
+            and str(getattr(report, "failure_stage", "") or "")
+            in ("resource", RuntimeFailureStage.RESOURCE)
+        ):
+            detail = error or reason
         return _attach_runtime(
             result,
             launch=report,
             verified=None,
             degraded=report.resource_degraded,
-            detail=report.resource_detail,
+            detail=detail,
             # 只透传真读回值（report 没有就是空串），被拒/异常路径不伪造
             cpu_max=str(getattr(report, "cpu_max", "") or ""),
             memory_max=str(getattr(report, "memory_max", "") or ""),

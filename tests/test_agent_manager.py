@@ -654,3 +654,107 @@ async def test_spawn_resolves_resource_policy_once(tmp_path, monkeypatch):
 
     await manager.spawn(SpawnRequest(agent_type="demo"))
     assert len(calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# #5 阻断项④：spawn 路径 runtime.resource.detail 补失败原因。
+# 三场景各有一个可区分的标记子串（两两不同，对应关系如下）：
+#   场景① 无 controller ⇒ "pre-spawn"
+#       ⇐ "controller does not support pre-spawn cgroup preparation"
+#   场景② 准备失败 ⇒ "preparation failed"
+#       ⇐ 准备异常的「类型: 内容」本例为
+#       "RuntimeError: cgroup preparation failed: fake memory controller offline"
+#       （controller 返回空 detail 时回退文案 "cgroup preparation failed" 同标记）
+#   场景③ 读回不一致 ⇒ "assignment could not be verified"
+#       ⇐ "cgroup assignment could not be verified"
+# ---------------------------------------------------------------------------
+
+
+class PreparationFailureController(RecordingController):
+    """场景② 桩：prepare_cgroup 抛异常（准备失败）。"""
+
+    async def prepare_cgroup(self, agent_id, limits):
+        raise RuntimeError(
+            "cgroup preparation failed: fake memory controller offline"
+        )
+
+
+class ReadbackMismatchController(RecordingController):
+    """场景③ 桩：准备成功，启动后读回不一致（enforced 为 False、detail 空）。"""
+
+    async def prepare_cgroup(self, agent_id, limits):
+        return CgroupApplyResult(
+            applied=True,
+            verified=None,
+            limits_verified=True,
+            detail="",
+        )
+
+    def preexec_hook(self, agent_id):
+        return lambda: None
+
+    async def apply_cgroup(self, agent_id, pid, limits):
+        return CgroupApplyResult(
+            applied=True,
+            verified=True,
+            limits_verified=False,
+            detail="",
+        )
+
+
+@pytest.mark.asyncio
+async def test_spawn_detail_no_controller_support(tmp_path):
+    """场景①：controller 无 prepare_cgroup ⇒ detail 非空且带 "pre-spawn" 标记。"""
+    write_agent(tmp_path, "demo")
+    controller = RecordingController()
+    manager = AgentManager(
+        resource_controller=controller,
+        agents_root=str(tmp_path),
+        resource_enforcement="hard",
+    )
+
+    resp = await manager.spawn(SpawnRequest(agent_type="demo"))
+
+    assert resp.status.value == "failed"
+    assert resp.runtime.failure_stage.value == "resource"
+    detail = resp.runtime.resource.detail
+    assert detail
+    assert "pre-spawn" in detail
+
+
+@pytest.mark.asyncio
+async def test_spawn_detail_preparation_failed(tmp_path):
+    """场景②：prepare_cgroup 抛异常 ⇒ detail 非空且带 "preparation failed" 标记。"""
+    write_agent(tmp_path, "demo")
+    manager = AgentManager(
+        resource_controller=PreparationFailureController(),
+        agents_root=str(tmp_path),
+        resource_enforcement="hard",
+    )
+
+    resp = await manager.spawn(SpawnRequest(agent_type="demo"))
+
+    assert resp.status.value == "failed"
+    assert resp.runtime.failure_stage.value == "resource"
+    detail = resp.runtime.resource.detail
+    assert detail
+    assert "preparation failed" in detail
+
+
+@pytest.mark.asyncio
+async def test_spawn_detail_readback_mismatch(tmp_path):
+    """场景③：启动后读回不一致 ⇒ detail 非空且带 "assignment could not be verified" 标记。"""
+    write_agent(tmp_path, "demo")
+    manager = AgentManager(
+        resource_controller=ReadbackMismatchController(),
+        agents_root=str(tmp_path),
+        resource_enforcement="hard",
+    )
+
+    resp = await manager.spawn(SpawnRequest(agent_type="demo"))
+
+    assert resp.status.value == "failed"
+    assert resp.runtime.failure_stage.value == "resource"
+    detail = resp.runtime.resource.detail
+    assert detail
+    assert "assignment could not be verified" in detail

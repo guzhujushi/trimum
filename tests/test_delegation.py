@@ -1067,3 +1067,67 @@ class TestResourcePolicyWiring:
         assert captured[1]["policy"] is None
         assert report2.cpu_max == "800000"
         assert report2.memory_max == "536870912"
+
+
+# ---------- #5 阻断项④：delegation 路径 resource.detail 补失败原因（只追加） ----------
+
+
+class TestResourceFailureDetailFallback:
+    """hard 未验证经 spawn 失败时，契约 resource.detail 不许为空。
+
+    spawn 以 ``failure_stage="resource"`` 明确报告资源失败（第 1 张新语义）
+    但 ``resource_detail`` 为空时，delegate 回退为 spawn 给出的 error/reason
+    （含资源原因）；其余路径 detail 语义不变（见 t7/t8 既有断言）。
+    """
+
+    @pytest.mark.asyncio
+    async def test_t13_hard_resource_failure_detail_from_spawn_error(self):
+        from trimum_core import runtime_contract
+
+        spawn_error = (
+            "resource enforcement required but not verified: "
+            "cgroup assignment could not be verified"
+        )
+
+        async def fake_spawn(p):
+            return delegation.ChildReport(
+                status="failed",
+                error=spawn_error,
+                failure_stage="resource",
+            )
+
+        result = await delegation.delegate(
+            parent_caps(["*"]), task("x"), spawn=fake_spawn, bus=None,
+            default_enforcement="hard",
+        )
+        assert result.status == delegation.STATUS_FAILED
+        rt = result.runtime
+        assert rt is not None
+        assert rt.failure_class is runtime_contract.RuntimeFailureClass.RESOURCE
+        assert rt.failure_stage is runtime_contract.RuntimeFailureStage.RESOURCE
+        # detail 非空，且含 spawn 给出的资源原因
+        assert rt.resource.detail
+        assert "cgroup assignment could not be verified" in rt.resource.detail
+        assert rt.resource.detail == spawn_error
+
+    @pytest.mark.asyncio
+    async def test_t14_resource_detail_kept_when_reported(self):
+        """resource_detail 非空时不回退：detail 语义不变（原样透传）。"""
+        from trimum_core import runtime_contract
+
+        async def fake_spawn(p):
+            return delegation.ChildReport(
+                status="failed",
+                error="some other error",
+                resource_detail="limits_state=systemd; unit=trm-agent-t14",
+                failure_stage="resource",
+            )
+
+        result = await delegation.delegate(
+            parent_caps(["*"]), task("x"), spawn=fake_spawn, bus=None,
+            default_enforcement="hard",
+        )
+        rt = result.runtime
+        assert rt is not None
+        assert rt.failure_stage is runtime_contract.RuntimeFailureStage.RESOURCE
+        assert rt.resource.detail == "limits_state=systemd; unit=trm-agent-t14"

@@ -146,12 +146,14 @@ class AgentManager:
             failure_stage=RuntimeFailureStage.EXECUTION,
             cpu_max: str = "",
             memory_max: str = "",
+            detail: str = "",
         ):
             response = SpawnResponse(
                 agent_id=agent_id, status=status, pid=pid, message=message)
             runtime = spawn_result_contract(
                 admission, response, launch=launch, verified=verified,
-                degraded=degraded, failure_stage=failure_stage,
+                degraded=degraded, detail=detail,
+                failure_stage=failure_stage,
                 cpu_max=cpu_max, memory_max=memory_max)
             return SpawnResponse(agent_id=agent_id, status=status, pid=pid,
                                  message=message, runtime=runtime)
@@ -214,6 +216,7 @@ class AgentManager:
                             f"not be recorded: {detail}"
                         ),
                         failure_stage=RuntimeFailureStage.RESOURCE,
+                        detail=detail,
                     )
                 log.warning(
                     "agent_manager.spawn.resource_policy_not_recorded",
@@ -281,6 +284,7 @@ class AgentManager:
                             f"before launch: {detail}"
                         ),
                         failure_stage=RuntimeFailureStage.RESOURCE,
+                        detail=detail,
                     )
 
             # 真实 spawn：脚本存在才起进程（未安装脚本 → 仅登记，保持旧语义）
@@ -314,6 +318,7 @@ class AgentManager:
             memory_max = ""
             enforcement_ok: bool | None = None
             enforcement_detail = prepare_detail
+            resource_detail = ""
             degraded = False
             result_stage = RuntimeFailureStage.EXECUTION
             if pid is not None and info.status == AgentStatus.RUNNING:
@@ -357,6 +362,7 @@ class AgentManager:
                 and enforcement_ok is not True
             ):
                 detail = enforcement_detail or "cgroup assignment could not be verified"
+                resource_detail = detail
                 if enforcement == "hard":
                     await self._stop_record(record, timeout=5.0)
                     info.status = AgentStatus.FAILED
@@ -390,6 +396,7 @@ class AgentManager:
                     f"no pre-exec guarantee: {prepare_detail})"
                 )
                 degraded = True
+                resource_detail = prepare_detail
 
             self._agents[agent_id] = record
 
@@ -411,6 +418,7 @@ class AgentManager:
             failure_stage=result_stage,
             cpu_max=cpu_max,
             memory_max=memory_max,
+            detail=resource_detail,
         )
 
     async def stop(self, agent_id: str, timeout: float = 5.0) -> bool:
