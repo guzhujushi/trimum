@@ -71,14 +71,31 @@ def resolve_agent_script(
     return script.resolve() if script.is_file() else None
 
 
+# U2-H env 白名单（#5 阻断项②）：子 Agent 环境**不得**继承完整父进程，
+# 只留子进程运行真正需要的最小集合，逐键留档：
+# - PATH：子脚本经 subprocess 调 git 等外部工具，命令解析依赖 PATH
+# - HOME：用户目录解析的锚（expanduser / ~/.trimum 等一切按 HOME 展开）
+# - LANG / LC_ALL：locale；缺失会让 Python 默认编码与文本处理行为漂移
+# - TMPDIR：临时文件目录（agent 脚本可能建临时文件）
+# - XDG_RUNTIME_DIR：cgroup 档实际派生的是 ``systemd-run --user``，它要靠
+#   ``$XDG_RUNTIME_DIR/bus`` 找用户总线（缺它 ⇒ "Failed to connect to bus"）；
+#   同时是逐用户运行目录（会话状态锚点）
+_CHILD_ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "XDG_RUNTIME_DIR")
+
+
 def build_agent_env(
     agent_id: str,
     agent_type: str,
     socket_path: Optional[str] = None,
     extra: Optional[dict[str, str]] = None,
 ) -> dict[str, str]:
-    """构造子 Agent 的环境变量（继承父进程 + trimum 约定变量）。"""
-    env = dict(os.environ)
+    """构造子 Agent 的环境变量（U2-H 白名单，不继承完整父进程）。
+
+    只含三类来源：① 白名单键（``_CHILD_ENV_ALLOWLIST``，仅取父进程已有者）
+    ② trimum 约定变量 ③ 显式注入的 ``extra``（优先于白名单同名键）。
+    白名单以外的调用方环境变量一律不进子进程。
+    """
+    env = {key: os.environ[key] for key in _CHILD_ENV_ALLOWLIST if key in os.environ}
     env["TRIMUM_AGENT_ID"] = agent_id
     env["TRIMUM_AGENT_TYPE"] = agent_type
     if socket_path:
@@ -479,6 +496,18 @@ def _sandbox_wrapper_argv(plan: Any, *, workdir: str, argv: Sequence[str]) -> li
     return head + [str(a) for a in argv]
 
 
+def _unit_env_clear_argv(env: dict[str, str]) -> list[str]:
+    """单元内 argv 外层前缀：``env -i`` + ``env`` 全部键（key 升序，值原样）。
+
+    systemd 用户管理器的会话环境（``DISPLAY`` / ``DBUS_SESSION_BUS_ADDRESS`` 等
+    40+ 键）随单元环境被继承，``--setenv`` 只能叠加覆盖、不能清除；要在单元内
+    先清空再显式注入，子进程 env 才只含白名单三类来源。``env -i`` 直接 exec 进
+    后续命令（不 fork），不改变 Layer K 施加（``_sandbox_wrapper_argv``）与单元
+    主进程身份；降级档（systemd 不可用、argv 原样返回）同样拿到同一套 env 口径。
+    """
+    return ["env", "-i"] + [f"{k}={v}" for k, v in sorted(env.items())]
+
+
 async def run_agent(
     agent_id: str,
     agent_type: str,
@@ -591,20 +620,24 @@ async def run_agent(
         unit = unit or None
         if state == sandbox_limits.STATE_SYSTEMD:
             workdir = str(script_path.parent)
-            # 单元里看不到调用方的环境（systemd-run 不继承）：只透传 TRIMUM_* 前缀，
-            # 让单元内的 plan_for 与外面看到同一套口径（明确给的键优先）。
-            unit_env = {k: v for k, v in os.environ.items() if k.startswith("TRIMUM_")}
-            unit_env.update(env)
+            # 单元里看不到调用方的环境（systemd-run 不继承）：只透传已白名单化的
+            # env（build_agent_env 的返回值 = 白名单键 + TRIMUM 约定变量 + extra），
+            # 与普通 spawn 走同一套口径；不再以 TRIMUM_ 前缀扫父进程 os.environ。
+            unit_env = dict(env)
 
             def argv_for(plan):  # 闭包：拿到 plan 才能拼出「单元内 argv」
                 inner = _sandbox_wrapper_argv(plan, workdir=workdir, argv=base_argv)
+                # systemd 用户管理器的会话环境随单元被继承：在单元内 argv 外层
+                # 包 ``env -i`` 前缀先清空再注入，子进程 env 与普通 spawn 同口径
+                # （见 _unit_env_clear_argv）
+                inner = _unit_env_clear_argv(unit_env) + inner
                 return list(
                     sandbox_limits.build_command(
                         inner,
                         agent_name=agent_type,
                         limits=limits,
                         systemd_ok=systemd_ok,
-                        env=unit_env,
+                        trusted_env=unit_env,
                         workdir=workdir,
                         unit=unit,
                     ).argv

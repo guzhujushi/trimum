@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
@@ -271,6 +272,9 @@ class TestCgroupWrapping:
         assert "MemoryMax=" in " ".join(recorded_argv[0])
         assert "SystemCallFilter" not in " ".join(recorded_argv[0])
         inner = recorded_argv[0][recorded_argv[0].index("--") + 1:]
+        # U2-H：单元内 argv 外层包 ``env -i`` 前缀（清掉用户管理器会话环境）
+        assert inner[:2] == ["env", "-i"]
+        inner = inner[inner.index(sys.executable):]
         assert inner[:4] == [sys.executable, "-m", "trimum_core.sandbox_exec", "--profile"]
         assert inner[inner.index("--") + 1:] == base_argv, "单元内最终 exec 的必须是 agent 本体"
         # 缺陷 1/2 回归钉：TRIMUM_ 变量透传 + 工作目录钉在脚本目录
@@ -329,6 +333,9 @@ class TestCgroupWrapping:
         assert f"--working-directory={script_dir}" in argv
 
         inner = argv[argv.index("--") + 1:]
+        # U2-H：单元内 argv 外层包 ``env -i`` 前缀（清掉用户管理器会话环境）
+        assert inner[:2] == ["env", "-i"]
+        inner = inner[inner.index(sys.executable):]
         sep = inner.index("--")
         head, tail = inner[:sep], inner[sep + 1:]
         assert head[:4] == [sys.executable, "-m", "trimum_core.sandbox_exec", "--profile"]
@@ -1035,3 +1042,130 @@ class TestSystemdReadback:
         assert soft_run.limits_state == "systemd-unverified"
         assert soft_run.cpu_max == ""
         assert soft_run.memory_max == ""
+
+
+# ---------- U2-H env 白名单探针（#5 阻断项②）----------
+# 口径：父进程先置一个随机标记变量，再真派生子脚本转储自己的 env 到文件，
+# 断言标记不在子进程、键集严格受白名单约束（继承完整父进程 ⇒ 必红）。
+
+ENV_DUMP_SCRIPT = """
+import json, os
+with open("env_dump.json", "w", encoding="utf-8") as fh:
+    json.dump(dict(os.environ), fh)
+"""
+
+
+class TestChildEnvWhitelist:
+    @pytest.mark.asyncio
+    async def test_child_env_excludes_parent_env(self, tmp_path, monkeypatch):
+        write_agent(tmp_path, "envprobe", ENV_DUMP_SCRIPT)
+        marker = f"leak-{os.getpid()}-{uuid.uuid4().hex}"
+        monkeypatch.setenv("TRIMUM_TEST_ENV_LEAK_MARKER", marker)
+        parent_env = dict(os.environ)
+
+        run = await run_agent(
+            "env1", "envprobe", base=tmp_path, cgroup=False,
+            extra_env={"TRIMUM_TEST_EXTRA_KEY": "extra-val"},
+        )
+        assert run.error == ""
+        assert run.returncode == 0
+        dump = json.loads(
+            (tmp_path / "envprobe" / "env_dump.json").read_text(encoding="utf-8")
+        )
+
+        # ① 调用方标记不得泄进子进程
+        assert "TRIMUM_TEST_ENV_LEAK_MARKER" not in dump
+        # ② 子进程键集 ⊆ 白名单 + trimum 约定变量 + 本用例显式注入
+        allowed = (
+            set(agent_launcher._CHILD_ENV_ALLOWLIST)
+            | {"TRIMUM_AGENT_ID", "TRIMUM_AGENT_TYPE", "TRIMUM_SOCKET_PATH"}
+            | {"TRIMUM_AGENT_USAGE_PATH"}  # run_agent 显式注入
+            | {"TRIMUM_TEST_EXTRA_KEY"}    # 本用例 extra
+        )
+        assert set(dump) <= allowed, f"白名单外的键: {sorted(set(dump) - allowed)}"
+        # ③ 键数远小于父进程（上界 = 白名单 + 3 约定变量 + 1 注入）
+        assert len(dump) <= len(agent_launcher._CHILD_ENV_ALLOWLIST) + 4
+        assert len(dump) < len(parent_env)
+        # ④ trimum 约定变量仍在
+        assert dump["TRIMUM_AGENT_ID"] == "env1"
+        assert dump["TRIMUM_AGENT_TYPE"] == "envprobe"
+        # 未传 socket_path ⇒ 约定变量缺席（与旧行为一致）
+        assert "TRIMUM_SOCKET_PATH" not in dump
+        # ⑤ 白名单键：父进程有则必须在子进程且值一致
+        for key in agent_launcher._CHILD_ENV_ALLOWLIST:
+            if key in parent_env:
+                assert dump.get(key) == parent_env[key], key
+        # ⑥ 显式注入的 extra 仍在
+        assert dump["TRIMUM_TEST_EXTRA_KEY"] == "extra-val"
+        # ⑦ run_agent 注入的 usage 路径仍在
+        assert dump.get("TRIMUM_AGENT_USAGE_PATH") == str(usage_path_for("env1", tmp_path))
+
+    @pytest.mark.asyncio
+    @pytest.mark.skipif(
+        not sandbox_limits.systemd_available(),
+        reason="systemd-run 不可用（本测试需在 systemd 真机上跑）",
+    )
+    async def test_cgroup_child_env_excludes_parent_env(self, tmp_path, monkeypatch):
+        """cgroup=True 档必须是同一套白名单口径（不许以 TRIMUM_ 前缀扫父进程）。
+
+        对照 cgroup=False 用例：父进程置随机标记 / 自定义变量 / 代理变量，
+        真跑 systemd-run 单元后断言它们都进不了子进程；extra 显式注入的
+        非 TRIMUM_ 键（LANG 覆盖）必须能到单元内（extra 优先级在 cgroup 路径成立）。
+        """
+        write_agent(tmp_path, "envprobe", ENV_DUMP_SCRIPT)
+        marker = f"leak-{os.getpid()}-{uuid.uuid4().hex}"
+        monkeypatch.setenv("TRIMUM_TEST_ENV_LEAK_MARKER", marker)
+        monkeypatch.setenv("CALLER_TEST_VAR", "caller-val")
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+        parent_env = dict(os.environ)
+
+        run = await run_agent(
+            "env2", "envprobe", base=tmp_path, cgroup=True,
+            extra_env={"TRIMUM_TEST_CGROUP_EXTRA": "cg-extra", "LANG": "C.UTF-8"},
+        )
+        assert run.error == ""
+        assert run.returncode == 0
+        dump = json.loads(
+            (tmp_path / "envprobe" / "env_dump.json").read_text(encoding="utf-8")
+        )
+
+        # ① 父进程标记 / 调用方自定义变量 / 代理变量不得泄进子进程
+        assert "TRIMUM_TEST_ENV_LEAK_MARKER" not in dump
+        assert "CALLER_TEST_VAR" not in dump
+        assert "HTTP_PROXY" not in dump
+        assert "HTTPS_PROXY" not in dump
+        # ② 子进程 TRIMUM_ 键 ⊆ 约定变量 ∪ 本用例 extra 注入的 TRIMUM_ 键
+        trimum_keys = {k for k in dump if k.startswith("TRIMUM_")}
+        allowed_trimum = (
+            {"TRIMUM_AGENT_ID", "TRIMUM_AGENT_TYPE",
+             "TRIMUM_SOCKET_PATH", "TRIMUM_AGENT_USAGE_PATH"}
+            | {"TRIMUM_TEST_CGROUP_EXTRA"}   # 本用例 extra
+        )
+        assert trimum_keys <= allowed_trimum, (
+            f"白名单外的 TRIMUM_ 键: {sorted(trimum_keys - allowed_trimum)}"
+        )
+        # ③ extra 显式注入的非 TRIMUM_ 键必须到单元内（extra 优先级在 cgroup 路径成立）
+        assert dump.get("LANG") == "C.UTF-8"
+        # ④ trimum 约定变量仍在
+        assert dump["TRIMUM_AGENT_ID"] == "env2"
+        assert dump["TRIMUM_AGENT_TYPE"] == "envprobe"
+        # 未传 socket_path ⇒ 约定变量缺席（与 cgroup=False 用例口径一致）
+        assert "TRIMUM_SOCKET_PATH" not in dump
+        # ⑤ extra 注入的 TRIMUM_ 键仍在
+        assert dump.get("TRIMUM_TEST_CGROUP_EXTRA") == "cg-extra"
+        # ⑥ run_agent 注入的 usage 路径仍在
+        assert dump.get("TRIMUM_AGENT_USAGE_PATH") == str(usage_path_for("env2", tmp_path))
+        # ⑦ 子进程键集 ⊆ 白名单 + trimum 约定变量 + 本用例显式注入
+        #    （systemd 用户管理器会话环境 DISPLAY / DBUS_* 等不得出现在子 env）
+        allowed = (
+            set(agent_launcher._CHILD_ENV_ALLOWLIST)
+            | {"TRIMUM_AGENT_ID", "TRIMUM_AGENT_TYPE", "TRIMUM_SOCKET_PATH"}
+            | {"TRIMUM_AGENT_USAGE_PATH"}   # run_agent 显式注入
+            | {"TRIMUM_TEST_CGROUP_EXTRA"}  # 本用例 extra
+        )
+        assert set(dump) <= allowed, f"白名单外的键: {sorted(set(dump) - allowed)}"
+        # ⑧ 键数必须远小于父进程（上界 = 白名单 + 3 约定变量 + 1 extra；
+        #    复现脚本的 bad 条件 len(child) >= len(parent) 必须为假）
+        assert len(dump) <= len(agent_launcher._CHILD_ENV_ALLOWLIST) + 5
+        assert len(dump) < len(parent_env)

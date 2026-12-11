@@ -233,6 +233,8 @@ def build_command(
     env: Mapping[str, str] | None = None,
     workdir: str | None = None,
     unit: str | None = None,
+    *,
+    trusted_env: Mapping[str, str] | None = None,
 ) -> Command:
     """把 `argv` 包成 `systemd-run --user` 命令；不可用时原样返回。
 
@@ -244,14 +246,22 @@ def build_command(
     * 不可用 → `Command(argv=tuple(argv), state=unsupported, unit=None)`：
       这是**如实降级**（没资源边界），不是失败；**`env` / `workdir` 在降级档一律
       忽略，argv 原样返回**（不偷偷加 `--setenv` / `--working-directory`）；
+    * `trusted_env`（keyword-only）：传入时其键**原样**拼 `--setenv`（按 key 升序、
+      **不按 `TRIMUM_` 前缀或任何白名单过滤**）——调用方用它即表示「这些键已做
+      白名单，责任在调用方」；与 `env` 并存时合并，同名键 trusted_env 优先，
+      整体按 key 升序；
     * 可用 → **argv 顺序固定**：
       `("systemd-run","--user","--quiet","--wait","--pipe","--collect",
       "--unit=<unit>",
       "--working-directory=<workdir>"（workdir 非空才加）,
-      各 "--setenv=K=V"（env 非空才加，**只透传键以 `TRIMUM_` 开头的项、按 key 升序**）,
+      各 "--setenv=K=V"（env / trusted_env 非空才加：**env 默认只透传
+      ``TRIMUM_`` 前缀键（约定变量 / 显式 extra）、按 key 升序**；trusted_env
+      原样透传，见上）,
       "-p", p0, ..., "--", *argv)`；**不改动传入的 argv**。
-      **严禁全量透传 env**（`BASH_FUNC_*%%` 之类会让 systemd-run 直接报错），
-      也严禁透传非 `TRIMUM_` 前缀的键。
+      **严禁全量透传 env**：``BASH_FUNC_*%%`` 之类未过滤键会让 systemd-run
+      直接报错，``DISPLAY`` / ``DBUS_*`` 等会话环境也不许进单元；单元最终
+      env 口径由 agent_launcher 在单元内的 ``env -i`` 前缀权威清一次，
+      那里才是权威边界。
     """
     argv_t = tuple(argv)
     if not argv_t:
@@ -268,10 +278,19 @@ def build_command(
     middle = ()
     if workdir:
         middle = middle + (f"--working-directory={workdir}",)
-    if env:
-        env = {k: str(v) for k, v in env.items() if str(k).startswith("TRIMUM_")}
-        env = dict(sorted(env.items(), key=lambda kv: kv[0]))
-        middle = middle + tuple(f"--setenv={k}={v}" for k, v in env.items())
+    if env or trusted_env:
+        merged_env = {
+            k: str(v)
+            for k, v in (env or {}).items()
+            if str(k).startswith("TRIMUM_")
+        }
+        if trusted_env:
+            for k, v in trusted_env.items():
+                merged_env[str(k)] = str(v)
+        middle = middle + tuple(
+            f"--setenv={k}={v}"
+            for k, v in sorted(merged_env.items(), key=lambda kv: kv[0])
+        )
     wrapped = (
         head
         + middle
