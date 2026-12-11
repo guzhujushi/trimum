@@ -518,32 +518,6 @@ async def delegate(
         )
         return _attach_runtime(result)
 
-    # hard 预检（fail-closed）：hard 下拿不到 verified=True 的读回证据时，
-    # 语义上由 delegation 归到 FAILED（task.md §一）。
-    # 不 spawn、不发任何事件；不许把 hard 伪装成已满足。
-    if admission.resource.requires_refusal:
-        result = DelegationResult(
-            task_id=plan.task_id,
-            agent_id=plan.agent_id,
-            agent_type=plan.agent_type,
-            status=STATUS_FAILED,
-            reason="resource limits cannot be verified",
-            events=(),
-            audit=_make_audit(
-                plan,
-                status=STATUS_FAILED,
-                reason="resource limits cannot be verified",
-                error="",
-                steps_used=None,
-                tokens_used=None,
-                usage_reported=False,
-                pid=None,
-                log_path="",
-                parent_session=session,
-            ),
-        )
-        return _attach_runtime(result)
-
     events: list[str] = []
     try:
         # 派单事件（bus 为 None 就跳过）

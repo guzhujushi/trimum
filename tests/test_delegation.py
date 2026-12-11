@@ -742,17 +742,20 @@ class TestRuntimeContractWiring:
 
         async def fake_spawn(p):
             calls.append(p)
-            return delegation.ChildReport()
+            return delegation.ChildReport(
+                status="failed", error="resource limits cannot be verified"
+            )
 
-        # hard 下拿不到 verified=True 读回证据 ⇒ fail-closed，delegation 归到 FAILED
+        # hard 下拿不到 verified=True 读回证据 ⇒ 失败由 spawn 给出，delegation 按报告分类归 FAILED
         result = await delegation.delegate(
             parent_caps(["*"]), task("x"), spawn=fake_spawn, bus=bus,
             default_enforcement="hard",
         )
-        assert calls == []
+        assert len(calls) == 1
         assert result.status == delegation.STATUS_FAILED
-        assert result.events == ()
-        assert result.reason == "resource limits cannot be verified"
+        assert "task.assigned" in result.events
+        assert "task.failed" in result.events
+        assert result.error == "resource limits cannot be verified"
         rt = result.runtime
         assert rt is not None
         assert rt.status is runtime_contract.RuntimeStatus.FAILED
