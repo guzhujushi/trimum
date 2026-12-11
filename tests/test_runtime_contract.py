@@ -25,7 +25,13 @@ RUNTIME_STATUS_VALUES = [
     "denied",
     "cancelled",
 ]
-FAILURE_CLASS_VALUES = ["none", "execution", "observability", "security_audit"]
+FAILURE_CLASS_VALUES = [
+    "none",
+    "execution",
+    "observability",
+    "security_audit",
+    "resource",
+]
 FAILURE_STAGE_VALUES = [
     "none",
     "request",
@@ -174,6 +180,39 @@ def test_failure_pair_mismatch_rejected():
         )
 
 
+def test_failure_class_resource_value_and_normalization():
+    cls = runtime_contract.RuntimeFailureClass
+    assert cls.RESOURCE.value == "resource"
+    res = runtime_contract.RuntimeResultContract(
+        entry="exec",
+        request_id="r",
+        status="failed",
+        failure_class="resource",
+        failure_stage="resource",
+    )
+    assert res.failure_class is cls.RESOURCE
+    assert res.failure_stage is runtime_contract.RuntimeFailureStage.RESOURCE
+    assert res.blocks_success is True
+
+
+def test_failure_pair_resource_with_none_stage_rejected():
+    # RESOURCE 与既有值一样必须与非 NONE stage 成对
+    with pytest.raises(ValueError):
+        runtime_contract.RuntimeResultContract(
+            entry="exec",
+            request_id="r",
+            failure_class="resource",
+            failure_stage="none",
+        )
+    with pytest.raises(ValueError):
+        runtime_contract.RuntimeResultContract(
+            entry="exec",
+            request_id="r",
+            failure_class="none",
+            failure_stage="resource",
+        )
+
+
 @pytest.mark.parametrize(
     ("failure_class", "expected"),
     [
@@ -229,6 +268,17 @@ def test_succeeded_with_observability_allowed():
     )
     assert res.status is runtime_contract.RuntimeStatus.SUCCEEDED
     assert res.blocks_success is False
+
+
+def test_succeeded_with_resource_rejected():
+    with pytest.raises(ValueError):
+        runtime_contract.RuntimeResultContract(
+            entry="exec",
+            request_id="r",
+            status="succeeded",
+            failure_class="resource",
+            failure_stage="resource",
+        )
 
 
 @pytest.mark.parametrize(

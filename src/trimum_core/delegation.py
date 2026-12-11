@@ -27,7 +27,7 @@ from typing import Any, Optional
 
 from . import capability, identity
 from .runtime_adapter import delegation_result_contract, prepare_delegation
-from .runtime_contract import RuntimeResultContract
+from .runtime_contract import RuntimeFailureStage, RuntimeResultContract
 
 # ---- 状态常量（名字与取值逐字一致）----
 STATUS_COMPLETED = "completed"
@@ -126,6 +126,9 @@ class ChildReport:
     # systemd 读回证据（R1-11c 第 2 片）：默认空串；被拒/异常路径不得伪造
     cpu_max: str = ""
     memory_max: str = ""
+    # 资源阶段失败标记：空串=未报告资源失败（按 EXECUTION 处理），
+    # "resource"=spawn 明确报告资源阶段失败（hard 闸门拒绝启动的结构化证据）
+    failure_stage: str = ""
 
 
 @dataclass(frozen=True)
@@ -345,6 +348,14 @@ def default_spawn(
             resource_detail += f"; unit={unit}"
         cpu_max = str(getattr(run, "cpu_max", "") or "")
         memory_max = str(getattr(run, "memory_max", "") or "")
+        # hard 闸门拒绝启动的结构化证据：enforcement=hard 且 limits_state 不是
+        # "systemd" 且 run/launch 带 error ⇒ 标 "resource"；禁止错误文本匹配
+        hard_gate = str(getattr(resource_policy, "enforcement", "") or "") == "hard"
+        resource_stage = (
+            "resource"
+            if hard_gate and limits_state != "systemd" and (run.error or (launch is not None and launch.error))
+            else ""
+        )
         evidence = {
             "sandbox": sandbox,
             "seccomp": seccomp,
@@ -357,9 +368,9 @@ def default_spawn(
             "memory_max": memory_max,
         }
         if run.error:
-            return ChildReport(status=STATUS_FAILED, error=run.error, log_path=log_path, **evidence)
+            return ChildReport(status=STATUS_FAILED, error=run.error, log_path=log_path, failure_stage=resource_stage, **evidence)
         if launch is not None and launch.error:
-            return ChildReport(status=STATUS_FAILED, error=str(launch.error), log_path=log_path, **evidence)
+            return ChildReport(status=STATUS_FAILED, error=str(launch.error), log_path=log_path, failure_stage=resource_stage, **evidence)
         if pid is None:
             return ChildReport(status=STATUS_FAILED, error="agent script not installed", log_path=log_path, **evidence)
         if run.timed_out:
@@ -479,7 +490,14 @@ async def delegate(
         detail: str = "",
         cpu_max: str = "",
         memory_max: str = "",
+        failure_stage: str = "",
     ) -> DelegationResult:
+        # spawn 明确报告资源阶段失败（"resource"）⇒ 透传 RESOURCE，其余按 EXECUTION
+        stage = (
+            RuntimeFailureStage.RESOURCE
+            if failure_stage in ("resource", RuntimeFailureStage.RESOURCE)
+            else RuntimeFailureStage.EXECUTION
+        )
         return replace(
             result,
             runtime=delegation_result_contract(
@@ -491,6 +509,7 @@ async def delegate(
                 detail=detail,
                 cpu_max=cpu_max,
                 memory_max=memory_max,
+                failure_stage=stage,
             ),
         )
 
@@ -632,6 +651,7 @@ async def delegate(
             # 只透传真读回值（report 没有就是空串），被拒/异常路径不伪造
             cpu_max=str(getattr(report, "cpu_max", "") or ""),
             memory_max=str(getattr(report, "memory_max", "") or ""),
+            failure_stage=str(getattr(report, "failure_stage", "") or ""),
         )
     except Exception as exc:  # noqa: BLE001 —— 除 ValueError 外兜底成 crashed
         # 这里兜底 spawn 抛异常 / 事件发送失败等一切运行时异常：子崩溃不影响父

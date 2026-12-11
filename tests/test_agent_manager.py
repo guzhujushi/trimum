@@ -504,7 +504,7 @@ async def test_spawn_hard_failure_uses_resource_stage(tmp_path):
     assert resp.pid is None
     assert resp.runtime.status.value == "failed"
     assert resp.runtime.failure_stage.value == "resource"
-    assert resp.runtime.failure_class.value == "execution"
+    assert resp.runtime.failure_class.value == "resource"
     assert resp.runtime.resource.enforcement == "hard"
     assert resp.runtime.resource.verified is None
     assert resp.runtime.resource.degraded is False

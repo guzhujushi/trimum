@@ -728,7 +728,7 @@ class TestRuntimeContractWiring:
         rt = result.runtime
         assert rt is not None
         assert rt.status is runtime_contract.RuntimeStatus.FAILED
-        assert rt.failure_class is runtime_contract.RuntimeFailureClass.EXECUTION
+        assert rt.failure_class is runtime_contract.RuntimeFailureClass.RESOURCE
         assert rt.failure_stage is runtime_contract.RuntimeFailureStage.RESOURCE
         assert rt.resource.verified is None
         assert rt.error == "budget exhausted: steps 21/20"
@@ -743,7 +743,9 @@ class TestRuntimeContractWiring:
         async def fake_spawn(p):
             calls.append(p)
             return delegation.ChildReport(
-                status="failed", error="resource limits cannot be verified"
+                status="failed",
+                error="resource limits cannot be verified",
+                failure_stage="resource",
             )
 
         # hard 下拿不到 verified=True 读回证据 ⇒ 失败由 spawn 给出，delegation 按报告分类归 FAILED
@@ -764,8 +766,8 @@ class TestRuntimeContractWiring:
         assert rt.resource.enforcement == "hard"
         assert rt.resource.verified is None
         assert rt.resource.requires_refusal is True
-        assert rt.failure_class is runtime_contract.RuntimeFailureClass.EXECUTION
-        assert rt.failure_stage is runtime_contract.RuntimeFailureStage.EXECUTION
+        assert rt.failure_class is runtime_contract.RuntimeFailureClass.RESOURCE
+        assert rt.failure_stage is runtime_contract.RuntimeFailureStage.RESOURCE
 
     @pytest.mark.asyncio
     async def test_t7_soft_off_degraded(self, monkeypatch):
@@ -858,6 +860,72 @@ class TestRuntimeContractWiring:
         assert cr.pid is None
         assert cr.log_path == ""
         assert cr.usage_reported is None
+
+
+class TestHardExecutionFailureStaysExecution:
+    """hard 闸门下，spawn 未明确报告资源阶段失败的失败仍是 EXECUTION。
+
+    资源失败必须由 spawn 以 ``failure_stage="resource"`` 显式报告
+    （见 test_t6）；普通 failed / 抛异常 / crashed 报告不升格为 RESOURCE。
+    """
+
+    @pytest.mark.asyncio
+    async def test_t10_hard_plain_failed_stays_execution(self):
+        from trimum_core import runtime_contract
+
+        async def fake_spawn(p):
+            return delegation.ChildReport(status="failed", error="boom")
+
+        result = await delegation.delegate(
+            parent_caps(["*"]), task("x"), spawn=fake_spawn, bus=None,
+            default_enforcement="hard",
+        )
+        assert result.status == delegation.STATUS_FAILED
+        assert result.error == "boom"
+        rt = result.runtime
+        assert rt is not None
+        assert rt.status is runtime_contract.RuntimeStatus.FAILED
+        assert rt.failure_class is runtime_contract.RuntimeFailureClass.EXECUTION
+        assert rt.failure_stage is runtime_contract.RuntimeFailureStage.EXECUTION
+        assert rt.resource.verified is None
+
+    @pytest.mark.asyncio
+    async def test_t11_hard_spawn_exception_stays_execution(self):
+        from trimum_core import runtime_contract
+
+        async def fake_spawn(p):
+            raise RuntimeError("boom")
+
+        result = await delegation.delegate(
+            parent_caps(["*"]), task("x"), spawn=fake_spawn, bus=None,
+            default_enforcement="hard",
+        )
+        assert result.status == delegation.STATUS_CRASHED
+        assert "boom" in result.error
+        rt = result.runtime
+        assert rt is not None
+        assert rt.status is runtime_contract.RuntimeStatus.FAILED
+        assert rt.failure_class is runtime_contract.RuntimeFailureClass.EXECUTION
+        assert rt.failure_stage is runtime_contract.RuntimeFailureStage.EXECUTION
+
+    @pytest.mark.asyncio
+    async def test_t12_hard_crashed_report_stays_execution(self):
+        from trimum_core import runtime_contract
+
+        async def fake_spawn(p):
+            return delegation.ChildReport(status="crashed", error="segfault")
+
+        result = await delegation.delegate(
+            parent_caps(["*"]), task("x"), spawn=fake_spawn, bus=None,
+            default_enforcement="hard",
+        )
+        # 自报非 completed 一律归 failed（分类顺序先判先赢），失败归类仍 EXECUTION
+        assert result.status == delegation.STATUS_FAILED
+        rt = result.runtime
+        assert rt is not None
+        assert rt.status is runtime_contract.RuntimeStatus.FAILED
+        assert rt.failure_class is runtime_contract.RuntimeFailureClass.EXECUTION
+        assert rt.failure_stage is runtime_contract.RuntimeFailureStage.EXECUTION
 
 
 # ---------- R1-11c 第 2 片：delegation 侧接同一套 ResourcePolicy（只追加） ----------

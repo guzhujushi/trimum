@@ -47,6 +47,7 @@ class RuntimeFailureClass(str, Enum):
     EXECUTION = "execution"
     OBSERVABILITY = "observability"
     SECURITY_AUDIT = "security_audit"
+    RESOURCE = "resource"
 
 
 class RuntimeFailureStage(str, Enum):
@@ -226,17 +227,23 @@ class RuntimeResultContract:
         if (
             self.status is RuntimeStatus.SUCCEEDED
             and self.failure_class
-            in (RuntimeFailureClass.EXECUTION, RuntimeFailureClass.SECURITY_AUDIT)
+            in (
+                RuntimeFailureClass.EXECUTION,
+                RuntimeFailureClass.RESOURCE,
+                RuntimeFailureClass.SECURITY_AUDIT,
+            )
         ):
             raise ValueError(
-                "status=succeeded cannot carry EXECUTION or SECURITY_AUDIT "
+                "status=succeeded cannot carry EXECUTION, RESOURCE or "
+                "SECURITY_AUDIT "
                 "failure_class"
             )
 
     @property
     def blocks_success(self) -> bool:
-        """仅 EXECUTION / SECURITY_AUDIT 阻断成功；NONE / OBSERVABILITY 不阻断。"""
+        """EXECUTION / RESOURCE / SECURITY_AUDIT 阻断成功；NONE / OBSERVABILITY 不阻断。"""
         return self.failure_class in (
             RuntimeFailureClass.EXECUTION,
+            RuntimeFailureClass.RESOURCE,
             RuntimeFailureClass.SECURITY_AUDIT,
         )

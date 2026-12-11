@@ -333,8 +333,12 @@ def spawn_result_contract(
     )
     message = str(getattr(response, "message", "") or "")
     if status is RuntimeStatus.FAILED:
-        failure_class = RuntimeFailureClass.EXECUTION
         stage = failure_stage
+        failure_class = (
+            RuntimeFailureClass.RESOURCE
+            if stage is RuntimeFailureStage.RESOURCE
+            else RuntimeFailureClass.EXECUTION
+        )
     else:
         failure_class = RuntimeFailureClass.NONE
         stage = RuntimeFailureStage.NONE
@@ -377,12 +381,14 @@ def delegation_result_contract(
     detail: str = "",
     cpu_max: str = "",
     memory_max: str = "",
+    failure_stage: RuntimeFailureStage = RuntimeFailureStage.EXECUTION,
 ) -> RuntimeResultContract:
     """把 ``DelegationResult`` 收敛成统一结果契约（delegation 路径）。
 
     失败语义：completed / rejected ⇒ NONE/NONE（rejected 是 DENIED，不是执行
-    失败）；failed / crashed / 未知 ⇒ EXECUTION/EXECUTION；
-    budget_exhausted ⇒ EXECUTION/RESOURCE。
+    失败）；budget_exhausted、或调用方显式透传的
+    ``failure_stage=RESOURCE``（spawn 明确报告的 hard 资源阶段失败）⇒
+    RESOURCE/RESOURCE；其余 failed / crashed / 未知 ⇒ EXECUTION/EXECUTION。
     """
     request = admission.request
     status_value = _status_value(getattr(result, "status", None))
@@ -395,11 +401,24 @@ def delegation_result_contract(
         )
     else:
         policy = admission.policy
+    # 失败归类基于读回后的最终资源证据（verified 以入参覆盖为准）
+    resource = replace(
+        admission.resource,
+        verified=verified,
+        degraded=degraded,
+        detail=detail or admission.resource.detail,
+        cpu_max=cpu_max,
+        memory_max=memory_max,
+    )
     if status_value in (STATUS_COMPLETED, STATUS_REJECTED):
         failure_class = RuntimeFailureClass.NONE
         stage = RuntimeFailureStage.NONE
-    elif status_value == STATUS_BUDGET_EXHAUSTED:
-        failure_class = RuntimeFailureClass.EXECUTION
+    elif (
+        status_value == STATUS_BUDGET_EXHAUSTED
+        or failure_stage is RuntimeFailureStage.RESOURCE
+    ):
+        # 资源维度失败：预算耗尽，或调用方显式透传 spawn 报告的资源阶段失败
+        failure_class = RuntimeFailureClass.RESOURCE
         stage = RuntimeFailureStage.RESOURCE
     else:
         failure_class = RuntimeFailureClass.EXECUTION
@@ -428,14 +447,7 @@ def delegation_result_contract(
         tool_call_id=request.tool_call_id,
         policy=policy,
         sandbox=sandbox_state_from_launch(launch, detail=detail),
-        resource=replace(
-            admission.resource,
-            verified=verified,
-            degraded=degraded,
-            detail=detail or admission.resource.detail,
-            cpu_max=cpu_max,
-            memory_max=memory_max,
-        ),
+        resource=resource,
         failure_class=failure_class,
         failure_stage=stage,
         exit_code=None,

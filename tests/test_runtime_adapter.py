@@ -254,8 +254,33 @@ def test_delegation_result_budget_exhausted_resource_stage():
         _delegation_admission(),
         FakeDelegationResult(status="budget_exhausted", error="budget"))
     assert result.status is RuntimeStatus.FAILED
-    assert result.failure_class is RuntimeFailureClass.EXECUTION
+    assert result.failure_class is RuntimeFailureClass.RESOURCE
     assert result.failure_stage is RuntimeFailureStage.RESOURCE
+
+
+def test_delegation_result_explicit_resource_stage():
+    # 调用方显式透传 spawn 报告的失败阶段 ⇒ 升格 RESOURCE/RESOURCE
+    result = ra.delegation_result_contract(
+        _delegation_admission(),
+        FakeDelegationResult(status="failed", error="hard gate refused"),
+        failure_stage=RuntimeFailureStage.RESOURCE)
+    assert result.status is RuntimeStatus.FAILED
+    assert result.failure_class is RuntimeFailureClass.RESOURCE
+    assert result.failure_stage is RuntimeFailureStage.RESOURCE
+
+
+def test_delegation_result_requires_refusal_without_stage_stays_execution():
+    # hard 下 requires_refusal 为真但调用方未透传 failure_stage ⇒ 不再升格，按 EXECUTION
+    admission = ra.prepare_delegation(
+        FakePlan(),
+        resource_config={"resource_enforcement": "hard"},
+        request_id="req-1")
+    assert admission.resource.requires_refusal is True
+    result = ra.delegation_result_contract(
+        admission, FakeDelegationResult(status="failed", error="boom"))
+    assert result.status is RuntimeStatus.FAILED
+    assert result.failure_class is RuntimeFailureClass.EXECUTION
+    assert result.failure_stage is RuntimeFailureStage.EXECUTION
 
 
 def test_delegation_result_completed_succeeded():
