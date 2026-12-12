@@ -242,3 +242,21 @@ GTK 控制中心（G2 第二片）；UI 不渲染 detail 原文与任何敏感�
   `Main.panel.statusArea.quickSettings.addExternalIndicator` 注册。
 - 状态刷新是「菜单打开 + 信号驱动」，无定时轮询（决策 8：Shell 主线程
   永不阻塞、最小空闲开销）。
+
+## GTK 控制中心（g2-gtk-control-center）
+
+- 运行：在仓库根目录执行 `python3 -m desktop.app.main`（需 PyGObject +
+  Gtk 4 + Adw 1 与桌面会话；无 gi 时 client 逻辑仍可由测试覆盖）。
+- .desktop 安装：把 `desktop/data/io.github.guzhujushi.Trimum.desktop`
+  拷到 `~/.local/share/applications/`，并把其中 Exec 改为
+  `env PYTHONPATH=<仓库路径> python3 -m desktop.app.main`
+  （仓库内的 .desktop 保持相对入口，不硬编码个人绝对路径）。
+- 回退：删除该 .desktop / 停用应用即回退，不影响 Core / Bridge /
+  Shell 扩展。
+- 审批流程：先打开审批详情后批准/拒绝按钮才可用；challenge 只存
+  Bridge 进程内、不上线、不落盘不打日志，client 未 open 或已过期时不
+  发送 ResolveApproval，open 后以空 challenge 发送，由 Bridge 回填最近
+  一次 open 的挑战、最终由 Core 校验裁决（见 §11.1）；resolve 失败不
+  自动重试；取消不产生副作用。
+- 限制：无 ListRuns/ListApprovals，按 ID 查询；全部 D-Bus 调用异步，
+  Bridge 离线时显示错误态不崩溃；真机 GTK 交互未自动验证，为人工项。

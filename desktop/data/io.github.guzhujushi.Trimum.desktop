@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Trimum
+Comment=Trimum control center
+Exec=python3 -m desktop.app.main
+Icon=io.github.guzhujushi.Trimum
+Categories=Utility;
+Terminal=false
