@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# trimum-dev —— 无人值守开发流水线：派活 → 实现(qwen) → 门禁 → 验收(ds) → 提交
+# agent-dev —— 无人值守开发流水线：派活 → 实现 → 门禁 → 验收 → 提交（trimum 实例默认值，见环境变量）
 #
 # 用法：
 #   scripts/trimum-dev.sh new    <task>                      新建任务骨架（tmp/trimum-dev/<task>/）
@@ -11,13 +11,20 @@
 #
 # 每个任务目录需要有：task.md（实现提示词）verify.md（验收提示词）commit-msg.txt
 #                      allowed.txt（白名单：一行一个允许改的文件）targets.txt（pytest 目标与参数）
-# 环境变量：TRIMUM_DEV_REPO / TRIMUM_DEV_CODEX_RUN / TRIMUM_DEV_IMPL_TIMEOUT /
-#           TRIMUM_DEV_VERIFY_TIMEOUT / TRIMUM_DEV_SANDBOX(=auto|workspace-write|bypass)
-#           TRIMUM_DEV_VERIFY_SANDBOX(=bypass|auto|workspace-write，默认 bypass，理由见 VERIFY_SANDBOX 定义处)
+# 环境变量（括号内为 trimum 实例默认值，换项目只改这些）：
+#   TRIMUM_DEV_REPO(~/trimum) / TRIMUM_DEV_ROOT($REPO/tmp/trimum-dev 工单根目录)
+#   TRIMUM_DEV_CODEX_RUN(~/bin/codex-run) / TRIMUM_DEV_IMPL_PROFILE(qwen) / TRIMUM_DEV_VERIFY_PROFILE(ds)
+#   TRIMUM_DEV_PYTHON($REPO/.venv/bin/python) / TRIMUM_DEV_REPORT_TITLE(trimum-dev report)
+#   TRIMUM_DEV_TEST_CMD(空=pytest 模板；非空为整条命令，{targets} 占位 targets.txt 内容)
+#   TRIMUM_DEV_LINT_CMD(未设=ruff 查白名单 .py；空=跳过；非空为整条命令，{files} 占位白名单 .py)
+#   TRIMUM_DEV_GATE_IGNORE(空；冒号分隔的 glob，命中文件不算越界，如未提交的研究文档)
+#   TRIMUM_DEV_IMPL_TIMEOUT(1800) / TRIMUM_DEV_VERIFY_TIMEOUT(1800)
+#   TRIMUM_DEV_SANDBOX(=auto|workspace-write|bypass)
+#   TRIMUM_DEV_VERIFY_SANDBOX(=bypass|auto|workspace-write，默认 bypass，理由见 VERIFY_SANDBOX 定义处)
 set -uo pipefail
 
 REPO="${TRIMUM_DEV_REPO:-$HOME/trimum}"
-DEVROOT="$REPO/tmp/trimum-dev"
+DEVROOT="${TRIMUM_DEV_ROOT:-$REPO/tmp/trimum-dev}"
 CODEX_RUN="${TRIMUM_DEV_CODEX_RUN:-$HOME/bin/codex-run}"
 IMPL_TIMEOUT="${TRIMUM_DEV_IMPL_TIMEOUT:-1800}"
 VERIFY_TIMEOUT="${TRIMUM_DEV_VERIFY_TIMEOUT:-1800}"
@@ -27,7 +34,13 @@ VERIFY_TIMEOUT="${TRIMUM_DEV_VERIFY_TIMEOUT:-1800}"
 # 验收窗口按契约是「只读 + 跑测试」，沙箱对它没有增益却有真实破坏性；要恢复沙箱用 TRIMUM_DEV_VERIFY_SANDBOX=workspace-write。
 VERIFY_SANDBOX="${TRIMUM_DEV_VERIFY_SANDBOX:-bypass}"
 SANDBOX_REQ="${TRIMUM_DEV_SANDBOX:-auto}"
-PY="$REPO/.venv/bin/python"
+PY="${TRIMUM_DEV_PYTHON:-$REPO/.venv/bin/python}"
+IMPL_PROFILE="${TRIMUM_DEV_IMPL_PROFILE:-qwen}"
+VERIFY_PROFILE="${TRIMUM_DEV_VERIFY_PROFILE:-ds}"
+TEST_CMD="${TRIMUM_DEV_TEST_CMD-}"
+LINT_CMD="${TRIMUM_DEV_LINT_CMD-__default__}"
+REPORT_TITLE="${TRIMUM_DEV_REPORT_TITLE:-trimum-dev report}"
+GATE_IGNORE="${TRIMUM_DEV_GATE_IGNORE:-}"
 
 ts() { date -Is; }
 say() { printf "%s %s\n" "$(ts)" "$*"; }
@@ -89,15 +102,26 @@ run_codex() { # profile prompt_file logfile timeout [sandbox]
 changed_files() {
   # ``-uall`` 必须带：默认的 porcelain 会把「整个新目录」折叠成一行 ``dir/``，
   # 于是新建目录里的文件过不了白名单门禁（E7s3a 实测：skills/code-review/ 被判越界）。
-  git -C "$REPO" status --porcelain=v1 -uall 2>/dev/null | sed -e "s/^...//" -e "s/.* -> //" | grep -v "^$"
+  # GATE_IGNORE 命中的文件（冒号分隔 glob）不计入改动：未提交的研究文档之类不该卡门禁。
+  local f pat skip
+  git -C "$REPO" status --porcelain=v1 -uall 2>/dev/null | sed -e "s/^...//" -e "s/.* -> //" | grep -v "^$" |
+  while read -r f; do
+    skip=""
+    if [ -n "$GATE_IGNORE" ]; then
+      local IFS=:
+      for pat in $GATE_IGNORE; do case "$f" in $pat) skip=1 ;; esac; done
+      unset IFS
+    fi
+    [ -n "$skip" ] || printf "%s\n" "$f"
+  done
 }
 
 stage_implement() { # dir [prompt] [logname]
   local dir="$1" prompt="${2:-task.md}" logname="${3:-implement}" log
   log="$dir/logs/$logname.log"
-  say "STAGE 实现(qwen) 开始 → $log（提示词 $prompt，超时 ${IMPL_TIMEOUT}s，沙箱=$SANDBOX）"
-  run_codex qwen "$dir/$prompt" "$log" "$IMPL_TIMEOUT"; local rc=$?
-  say "STAGE 实现(qwen) 结束 rc=$rc"
+  say "STAGE 实现($IMPL_PROFILE) 开始 → $log（提示词 $prompt，超时 ${IMPL_TIMEOUT}s，沙箱=$SANDBOX）"
+  run_codex "$IMPL_PROFILE" "$dir/$prompt" "$log" "$IMPL_TIMEOUT"; local rc=$?
+  say "STAGE 实现($IMPL_PROFILE) 结束 rc=$rc"
   return "$rc"
 }
 
@@ -124,9 +148,18 @@ stage_checks() { # dir
       case "$f" in *.py) "$PY" -m py_compile "$REPO/$f" && echo "  ok $f" || { echo "  FAIL $f"; rc=1; } ;; esac
     done < <(changed_files)
     echo "== $(ts) 目标测试 =="
-    ( cd "$REPO" && "$PY" -m pytest $(cat "$dir/targets.txt") --basetemp tmp/pytest-tmp-dev -p no:cacheprovider ) || rc=1
-    echo "== $(ts) ruff（有就用，只记录不改）=="
-    ( cd "$REPO" && "$PY" -m ruff check $(sed -n "s/^\(.*\.py\)$/\1/p" "$dir/allowed.txt" | tr "\n" " ") ) 2>&1 || echo "  (ruff 不可用或有问题，见上)"
+    if [ -n "$TEST_CMD" ]; then
+      ( cd "$REPO" && eval "${TEST_CMD//\{targets\}/$(cat "$dir/targets.txt")}" ) || rc=1
+    else
+      ( cd "$REPO" && "$PY" -m pytest $(cat "$dir/targets.txt") --basetemp tmp/pytest-tmp-dev -p no:cacheprovider ) || rc=1
+    fi
+    if [ "$LINT_CMD" = "__default__" ]; then
+      echo "== $(ts) ruff（有就用，只记录不改）=="
+      ( cd "$REPO" && "$PY" -m ruff check $(sed -n "s/^\(.*\.py\)$/\1/p" "$dir/allowed.txt" | tr "\n" " ") ) 2>&1 || echo "  (ruff 不可用或有问题，见上)"
+    elif [ -n "$LINT_CMD" ]; then
+      echo "== $(ts) lint =="
+      ( cd "$REPO" && eval "${LINT_CMD//\{files\}/$(sed -n "s/^\(.*\.py\)$/\1/p" "$dir/allowed.txt" | tr "\n" " ")}" ) 2>&1 || echo "  (lint 不可用或有问题，见上)"
+    fi
     echo "== $(ts) diffstat =="
     git -C "$REPO" diff --stat
   } >> "$log" 2>&1
@@ -140,10 +173,10 @@ stage_verify() { # dir
   : > "$log"   # 重跑就重开一份，别把上一次的裁决和新内容混在一起
   head_before="$(git -C "$REPO" rev-parse HEAD)"
   before="$(changed_files | sort)"
-  say "STAGE 验收(ds) 开始 → $log（超时 ${VERIFY_TIMEOUT}s，沙箱=$VERIFY_SANDBOX）"
-  run_codex ds "$dir/verify.md" "$log" "$VERIFY_TIMEOUT" "$VERIFY_SANDBOX"; rc=$?
+  say "STAGE 验收($VERIFY_PROFILE) 开始 → $log（超时 ${VERIFY_TIMEOUT}s，沙箱=$VERIFY_SANDBOX）"
+  run_codex "$VERIFY_PROFILE" "$dir/verify.md" "$log" "$VERIFY_TIMEOUT" "$VERIFY_SANDBOX"; rc=$?
   VERDICT="$(grep -oE "^VERDICT: [A-Za-z]+" "$log" 2>/dev/null | tail -1 | awk "{print \$2}")"
-  say "STAGE 验收(ds) 结束 rc=$rc verdict=${VERDICT:-未知}"
+  say "STAGE 验收($VERIFY_PROFILE) 结束 rc=$rc verdict=${VERDICT:-未知}"
   # 护栏：验收窗口跑在 bypass 下，契约是只读 —— 动了文件或产生了提交就直接判 FAIL
   head_after="$(git -C "$REPO" rev-parse HEAD)"
   after="$(changed_files | sort)"
@@ -174,7 +207,7 @@ stage_commit() { # dir
 write_report() { # dir status
   local dir="$1" status="$2" r="$1/report.md"
   {
-    echo "# trimum-dev report — $(basename "$dir")"
+    echo "# $REPORT_TITLE — $(basename "$dir")"
     echo
     echo "- 时间：$(ts)"
     echo "- 起始 HEAD：${BASE_SHA:-?}  结束 HEAD：$(git -C "$REPO" rev-parse --short HEAD)"
@@ -235,7 +268,7 @@ cmd_new() { # name
 【落点】<文件A>:<行号区间> 的 <函数名>；口径按 <现有签名>。
 
 【硬约束】① 不许全仓搜索 / 不许读 <模块X> 之外的源码，找不到落点就停下报告；
-         ② 不许跑 pytest 全量、不许 git 提交，只允许 python -m py_compile <文件A>；
+         ② 不许跑全量测试、不许 git 提交，只允许 python -m py_compile <文件A>；
          ③ 改完即停，不做顺手优化、不重构无关行。
 
 【输出】固定三段：① 改动清单（文件:行号 + 一句话）② 为什么这样改（≤3 行）
@@ -312,7 +345,7 @@ cmd_status() { # name
   if [ -f "$dir/report.md" ]; then echo "--- report.md ---"; cat "$dir/report.md"; else echo "(还没有 report.md，仍在跑)"; fi
   echo "--- run.log 末尾 ---"; tail -15 "$dir/logs/run.log" 2>/dev/null
   echo "--- 当前工作区 ---"; git -C "$REPO" status --porcelain=v1 -b
-  if pgrep -af "[t]rimum-dev.sh run $name" >/dev/null; then echo "--- 进程：仍在跑 ---"; else echo "--- 进程：已结束 ---"; fi
+  if pgrep -af "[$(basename "$0" | cut -c1)]$(basename "$0" | cut -c2-) (run|fix|verify) $name" >/dev/null; then echo "--- 进程：仍在跑 ---"; else echo "--- 进程：已结束 ---"; fi
 }
 
 case "${1:-}" in

@@ -1,6 +1,8 @@
 # Agent 工单流水线规范（qwen 实现 / ds 验收）
 
 > 状态：**2026-11-22 定稿**。本文是“怎样把仓库任务写成工单、交给子 Agent 窗口执行”的唯一真源。
+> 2026-12-13 通用化：流程本身与项目无关，文中 qwen/ds、pytest、`server` 分支、真机基线
+> 均为 **trimum 实例默认值**；换项目只改 §10 的配置项，其余原样可用。
 > 它描述的是**开发派活流程**，不是 trimum 运行时里的 Agent 协议；运行时契约见
 > `docs/architecture/agent-runtime.md` 与 `docs/CODING-AGENT-PLAN.md`。
 
@@ -185,3 +187,25 @@ export TRIMUM_DEV_CODEX_RUN=/path/to/codex-run
 - 不允许实现窗口扩大范围、全仓搜索、整文件重写、跑全量、做 git 事务。
 - 不允许跳过验收直接提交；不允许把观测/审计失败变成业务失败。
 - 不允许为了让测试变绿而放宽沙箱、审批或 fail-closed 语义。
+
+
+## 10. 配置与实例值（换项目只改这里）
+
+流水线脚本全部实例差异走环境变量，默认值即 trimum 实例：
+
+| 环境变量 | trimum 默认 | 换项目示例（数据工厂） |
+|---|---|---|
+| `TRIMUM_DEV_REPO` | `~/trimum` | 数据工厂仓库路径 |
+| `TRIMUM_DEV_ROOT` | `$REPO/tmp/trimum-dev` | `$REPO/tmp/agent-dev` |
+| `TRIMUM_DEV_IMPL_PROFILE` / `TRIMUM_DEV_VERIFY_PROFILE` | `qwen` / `ds` | 按该项目分工（如 Codex 实现、独立窗口验收）；硬规则不变：实现者≠验收者 |
+| `TRIMUM_DEV_PYTHON` | `$REPO/.venv/bin/python` | `$REPO/.venv-df/bin/python` |
+| `TRIMUM_DEV_TEST_CMD` | 空 = pytest 模板（targets.txt 拼参数） | 整条命令，`{targets}` 占位；如 unittest 双模 + 冻结审计的组合命令 |
+| `TRIMUM_DEV_LINT_CMD` | 未设 = ruff 查白名单 .py；空 = 跳过 | 整条命令，`{files}` 占位白名单 .py |
+| `TRIMUM_DEV_GATE_IGNORE` | 空 | 冒号分隔 glob；未提交的研究文档等不计入越界 |
+| `TRIMUM_DEV_REPORT_TITLE` | `trimum-dev report` | 项目名 |
+| `TRIMUM_DEV_IMPL_TIMEOUT` / `TRIMUM_DEV_VERIFY_TIMEOUT` | 1800 / 1800 | 按模型速度放宽，避免经常超时被杀 |
+| 推送分支 | `server`（协调者核验后推） | `main` |
+
+守夜/协调者的说明同样分两层：通用层（串行、FAIL 写 task-fix 就地修、超时不叫阻塞、
+lasting-impact 决策停下找人、状态变化才汇报）与实例层（仓库路径、分支、队列文件位置、
+汇报去向、契约名词）。新项目复制一份说明、只替换实例层。
