@@ -312,7 +312,14 @@ def classify_transport_error(exc: Exception) -> BridgeClientError:
     :class:`BridgeRejectedError` (fixed message, server text dropped);
     bus-level failures (no owner, no reply, timeout, service unknown) map
     to :class:`BridgeUnavailableError`.
+
+    Already-classified :class:`BridgeClientError` instances pass through
+    unchanged (idempotent) so a second classification call in the client
+    roundtrip cannot demote a :class:`BridgeRejectedError` to the
+    unavailable fallback.
     """
+    if isinstance(exc, BridgeClientError):
+        return exc
     text = _error_text(exc)
     match = _REMOTE_ERROR_RE.search(text)
     if match:

@@ -407,6 +407,37 @@ def test_remote_forbidden_maps_to_rejected_fixed_message():
     assert "uid mismatch" not in error.message
 
 
+# --- 4b. classify_transport_error idempotency (7b) ---------------------------------
+
+def test_classify_is_idempotent_for_classified_rejected():
+    forbidden = C.BridgeRejectedError(
+        C.contract.ERROR_FORBIDDEN,
+        "the bridge rejected the request (not authorized)")
+    not_found = C.BridgeRejectedError(
+        C.contract.ERROR_NOT_FOUND,
+        "the bridge rejected the request (not found)")
+    for err in (forbidden, not_found):
+        assert C.classify_transport_error(err) is err
+        assert isinstance(err, C.BridgeRejectedError)
+    assert forbidden.name == C.contract.ERROR_FORBIDDEN
+    assert not_found.name == C.contract.ERROR_NOT_FOUND
+
+
+def test_classify_is_idempotent_for_classified_unavailable():
+    err = C.BridgeUnavailableError(
+        C.contract.ERROR_UNAVAILABLE, "the bridge is not reachable")
+    assert C.classify_transport_error(err) is err
+    assert isinstance(err, C.BridgeUnavailableError)
+    assert err.name == C.contract.ERROR_UNAVAILABLE
+
+
+def test_raw_gdbus_forbidden_text_still_maps_to_rejected():
+    err = C.classify_transport_error(
+        Exception("GDBus.Error:io.github.guzhujushi.Trimum.Error.Forbidden: x"))
+    assert isinstance(err, C.BridgeRejectedError)
+    assert err.name == C.contract.ERROR_FORBIDDEN
+
+
 # --- 5. GioDBusTransport construction (no gi required) -----------------------------
 
 def test_gio_dbus_transport_defaults_and_injectable_bus():
