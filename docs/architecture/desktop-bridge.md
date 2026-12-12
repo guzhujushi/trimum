@@ -182,3 +182,63 @@ D-Bus 错误名（**只有这 6 个，不许自创**）：
 7. **信号窗口**：`poll_once` 去重是进程级的，Bridge 重启后会从
    `events.history` 现有窗口（内存 100 条，§10）重新发出未去重信号；
    重连方必须以 `GetStatus` / `GetRunSnapshot` 的权威态为准。
+
+## 12. G2 Shell 第一片：GNOME Shell 扩展（2026-12-12 追加）
+
+**交付**：`desktop/gnome-shell/`（GNOME 46 ESM，uuid `trimum@guzhujushi.github.io`）：
+`extension.js` / `metadata.json` / `prefs.js`（Adw 偏好页）/
+gschema 源码在 `desktop/data/io.github.guzhujushi.Trimum.gschema.xml`
+（`glib-compile-schemas --strict --dry-run` 过）。静态契约测试：
+`tests/test_desktop_shell.py`（不依赖真机 Shell / 会话总线）。
+
+**能力面（Shell 侧只读，不写任何 D-Bus 方法）**：
+- 快捷键：`Main.wm.addKeybinding`（键名 `toggle-trimum`，
+  `Shell.ActionMode.NORMAL`），绑定来自 GSettings
+  `io.github.guzhujushi.Trimum` 键 `toggle-trimum`（type `as`），默认
+  `['<Super><Alt>space']`
+  （决策 6，可配置；不走 GlobalShortcuts Portal，§3.1）。触发时按 desktop id
+  `io.github.guzhujushi.Trimum.desktop` 用 `Gio.AppInfo` 找到控制中心应用并
+  启动；找不到应用只在菜单状态行提示「未找到控制中心应用」，不抛错、不阻塞
+  Shell 主线程（扫描推迟到 idle）。
+- Quick Settings：网格条目（实时摘要：运行 / 待审批 / 降级）+ 面板状态
+  指示器（●/○）。菜单只有三行：状态行（Bridge 连接 / Core 连接 / 运行数 /
+  待审批数 / degraded 标记）、「打开控制中心」、「刷新状态」。
+- 状态数据：全异步 `GetStatus`（`Gio.DBusProxy.new_for_bus` 八参 + `new_for_bus_finish` / `call_finish` 全异步回调，
+  无任何同步 D-Bus 调用，决策 8）；菜单打开时刷新一次；订阅
+  `StatusChanged`（直接更新）与 `ApprovalPending`（触发一次只读 GetStatus 取
+  权威计数）。Bridge 不可达显示「未连接」，不崩溃、**不自动批准任何事**。
+
+**边界（同 §7，不放宽）**：Shell 内无审批 / 提交 / 取消 / 调用桌面动作类
+D-Bus 方法（`ResolveApproval` / `SubmitTask` / `CancelRun` /
+`OpenApproval` / `InvokeDesktopAction` 在扩展源码中零出现）——审批与提交只在
+GTK 控制中心（G2 第二片）；UI 不渲染 detail 原文与任何敏感字段
+（command / cwd / prompt / env / token / secret）；错误信息不泄露内部路径 /
+后端细节（§4.5 设计规则 5，fail-safe）。
+
+**清理契约**：`disable()` 对称——`removeKeybinding`、断开全部信号
+（`_connectSignal` 追踪 / `_disconnectSignals` 清理）、关闭并 destroy
+菜单 / 指示器 / QS 条目、全部引用置空；异步回调带 `settings === null`
+哨兵，enable/disable 可重复无泄漏（静态契约已测，真机验证为人工项）。
+
+**安装 / 启用 / 禁用 / 回退**（GNOME 46，Wayland）：
+1. 安装：把 `desktop/gnome-shell/` 整目录拷到
+   `~/.local/share/gnome-shell/extensions/trimum@guzhujushi.github.io/`；
+   再把 `desktop/data/io.github.guzhujushi.Trimum.gschema.xml` 复制到
+   `<扩展目录>/schemas/` 并 `glib-compile-schemas <扩展目录>/schemas`。
+2. 启用：设置 → 扩展 页面启用（无桌面会话环境下无 gnome-extensions CLI；
+   可用 `gsettings get org.gnome.shell enabled-extensions` 校验）。
+3. 禁用：扩展页关闭（走 `disable()`），或删目录后注销。
+4. 回退：**禁用扩展即回退**——快捷键、QS 条目、面板指示器全部消失，
+   Core / Bridge 完全不受影响；GTK 控制中心独立于扩展，仍可直接使用。
+
+**已知限制**：
+- 真机 enable/disable / 快捷键触发 / 菜单刷新**未自动验证**（开发环境无
+  GNOME 46 会话），需人工确认：disable→enable 无泄漏、快捷键 ≤ 300ms 到
+  面板、Bridge 离线不崩溃且显示「未连接」。
+- 决策 6 的快捷键冲突核对（`Super+Alt+Space` 真机实测不占输入法 / 终端）
+  为人工项。
+- QS 条目为 Shell 46 原生写法：`QuickSettings.SystemIndicator` +
+  `QuickSettings.QuickToggle` 子类，经
+  `Main.panel.statusArea.quickSettings.addExternalIndicator` 注册。
+- 状态刷新是「菜单打开 + 信号驱动」，无定时轮询（决策 8：Shell 主线程
+  永不阻塞、最小空闲开销）。

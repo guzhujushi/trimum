@@ -1,0 +1,8 @@
+{
+  "uuid": "trimum@guzhujushi.github.io",
+  "name": "Trimum",
+  "description": "Trimum Desktop Bridge entry: configurable shortcut + Quick Settings status (read-only).",
+  "version": "0.1.0",
+  "shell-version": ["46"],
+  "settings-schema": "io.github.guzhujushi.Trimum"
+}

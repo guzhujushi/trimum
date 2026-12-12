@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="io.github.guzhujushi.Trimum" path="/io/github/guzhujushi/Trimum/">
+    <key name="toggle-trimum" type="as">
+      <default>['&lt;Super&gt;&lt;Alt&gt;space']</default>
+      <summary>Keyboard shortcut that opens the Trimum control center</summary>
+      <description>
+        Array of keyboard shortcuts in D-Bus format that opens the Trimum
+        control center application (desktop id
+        io.github.guzhujushi.Trimum.desktop). An empty array disables the
+        shortcut.
+      </description>
+    </key>
+  </schema>
+</schemalist>
