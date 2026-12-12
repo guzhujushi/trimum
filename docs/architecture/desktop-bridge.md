@@ -260,3 +260,29 @@ GTK 控制中心（G2 第二片）；UI 不渲染 detail 原文与任何敏感�
   自动重试；取消不产生副作用。
 - 限制：无 ListRuns/ListApprovals，按 ID 查询；全部 D-Bus 调用异步，
   Bridge 离线时显示错误态不崩溃；真机 GTK 交互未自动验证，为人工项。
+
+## Core 原生通知（g2-core-notifications）
+
+- 行为：Core 在待审批请求落 ApprovalStore 成功后，经会话总线直发
+`org.freedesktop.Notifications.Notify`（app_name=Trimum，不经 Bridge）；
+通知只提示与打开详情（actions 只有 default），不在通知按钮上直接
+批准/拒绝高风险操作，批准仍走控制中心先 open 后 resolve 的流程。
+- 内容：正文只含 tool 与 risk 的脱敏文本（各只保留首个白名单 token
+`[A-Za-z0-9][A-Za-z0-9_.-]*` 且不含 secret/token/password 等子串，其余一律
+`unknown`），绝不含 command / cwd / reason 原文 / agent_id / 密钥类内容。
+- 开关：默认开；环境变量 `TRIMUM_DESKTOP_NOTIFICATIONS=0` 关闭（坏值按
+开处理，只读一次）。
+- 消隐时长：默认 10000ms、有界；最高优先级已出现的候选决定结果，
+已出现的 0 / 坏值 / 非整数直接回退默认 10000ms、不落下一级，只有候选缺失
+才落下一级；可用环境变量 `TRIMUM_DESKTOP_NOTIFICATION_EXPIRE_MS` 或配置键
+`desktop.notifications.expire_ms` 覆盖（显式参数 > env > 配置 > 默认）。
+- 失败语义（fail-safe）：无会话总线 / 发送失败一律静默返回 False、绝不
+抛错，不改变审批返回值与决策——通知失败只降可见性，不降安全边界，
+也不把 confirm 变 allow/deny。
+- 依赖：`trmd` 运行时需可 `import gi`（PyGObject）；`gi` 不可用
+（如部署 venv 未装）时通知静默不发送、返回 False，不影响审批与决策；
+本片不含打包 / 部署改动，部署时需自行保证运行环境有 PyGObject。
+- 回退：关开关（`=0`）即回退，不影响 Core / Bridge / Shell 扩展 /
+GTK 控制中心。
+- 限制：点击通知打开详情依赖桌面环境对 default action 的处理，未真机
+验证前不声称已通；通知本身不承载批准能力。

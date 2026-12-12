@@ -19,6 +19,7 @@ import logging
 import time
 from typing import Any, Optional
 
+from .desktop_notifications import notify_approval_pending
 from .models import RiskLevel, Action, TRMErrorCode, TrimumError
 from .policy_engine import PolicyEngine
 from .resource_controller import ResourceController, PsutilController, ResourceUsage, ResourceLimits, ResourceCheckResult
@@ -364,17 +365,28 @@ class SecurityRule:
         risk_level: str,
         reason: str,
     ) -> Optional[str]:
-        """把一次 confirm 决策落成待批请求，返回 approval_id；没挂 store 或失败 ⇒ None。"""
+        """把一次 confirm 决策落成待批请求，返回 approval_id；没挂 store 或失败 ⇒ None。
+
+        拿到 id 后 best-effort 发原生桌面通知（G2 第三片，见
+        desktop_notifications.py）：通知只提示与打开详情，正文只含
+        tool/risk 脱敏文本；发送失败静默吞掉、不改返回值——决策逻辑与
+        ApprovalStore 语义不受影响（fail-safe：只降可见性，不降安全边界）。
+        """
         if self._approval_store is None:
             return None
         try:
-            return self._approval_store.request(
+            approval_id = self._approval_store.request(
                 agent_id=agent_id, tool="shell", command=command, cwd=cwd,
                 risk_level=risk_level, reason=reason,
             ).id
         except Exception:
             log.warning("security_rule.approval_request_failed", exc_info=True)
             return None
+        try:
+            notify_approval_pending(approval_id, "shell", risk_level)
+        except Exception:
+            log.debug("security_rule.approval_notification_failed", exc_info=True)
+        return approval_id
 
     # ------------------------------------------------------------------
     # Landlock 接口（Phase 4 存根）
