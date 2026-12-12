@@ -286,3 +286,38 @@ GTK 控制中心（G2 第二片）；UI 不渲染 detail 原文与任何敏感�
 GTK 控制中心。
 - 限制：点击通知打开详情依赖桌面环境对 default action 的处理，未真机
 验证前不声称已通；通知本身不承载批准能力。
+
+## G3 最小前台上下文（desktop/context.py，2026-12-13 追加）
+
+- 定位：G3 步骤①「最小前台上下文契约 + 采集」。依赖 G1 已 PASS。
+**纯 Python 契约层，不新增任何 Bridge D-Bus 方法与错误名**；仿
+`desktop/bridge/contract.py` 纪律——模块顶层禁止 `import gi`/`Gtk`，
+桌面包仍可无显示 / 无 Core 直接 `import`。
+- 公开 API（exactly，`__all__` 钉死）：`UNKNOWN`、`ContextSnapshot`、
+`capture_context`、`snapshot_to_dict`、`is_expired`。
+- `ContextSnapshot`（`frozen` dataclass）十字段定序：
+`source / captured_at / expires_at / scope / trust_level / consent /
+app_id / workspace / file_uri / project_root`；**无**
+`window_title` / `clipboard` / `content` 字段（结构上不存在）。
+- 采集口径：provider 是零参 callable，返回 dict 或 None；只认
+`app_id / workspace / file_uri / project_root / source` 五个键，其余键
+（尤其 `window_title` / `clipboard` / `file_content`）一律丢弃不进快照。
+- 固定契约字段：`scope` 恒 `foreground`、`trust_level` 恒 `untrusted`、
+`consent` 恒 `pending`（非 provider 数据，传了也忽略，provider 不得伪造）。
+缺失 / 空 / 非 str 的采集字段一律 `UNKNOWN`。
+- 锁定（`session_locked=True`）：不采集——`app_id / workspace / file_uri /
+project_root` 全 `UNKNOWN`、`source="locked"`、`consent="denied"`
+（`scope` / `trust_level` 不随锁变，仍走默认）。
+- TTL：`ttl_seconds` 非正 / 非有限 / 非数值一律回退 300；
+`expires_at = captured_at + ttl`；provider 抛异常 / 返回非 dict 时
+全 `UNKNOWN` 且不抛。
+- 字段校验（对齐 contract `metadata.workspace` 口径）：`app_id` 只收
+`[A-Za-z0-9._-]` 且 ≤128 字符；`file_uri` 只收 `file://` 前缀；
+`workspace` / `project_root` 只收不带 `..` 的绝对路径；不满足即 `UNKNOWN`。
+- `snapshot_to_dict`：十字段全出、绝不省略键，缺失 / 空串归一为
+`UNKNOWN`，两个 float 字段原样透传。`is_expired`：`now >= expires_at`
+（边界语义与 Bridge 现有到期判断一致）。
+- 默认最小：只活动应用 ID + 工作空间；文件内容 / 剪贴板 / 窗口标题
+**默认不采集**，每次需显式确认才分享（留待后续片，本片不做）。
+- 测试：`tests/test_desktop_context.py`（纯 stdlib + pytest，无 `gi`、
+无 D-Bus / 显示，不 `importorskip`；42 passed）。
