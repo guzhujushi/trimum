@@ -27,11 +27,15 @@ Supported methods:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import os
 import socket as stdlib_socket
+import struct
 import sys
-from typing import Any, Callable, Coroutine
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Coroutine, Optional
 
 from pydantic import BaseModel
 
@@ -133,6 +137,95 @@ class RpcRouter:
 
     def get(self, method: str) -> Handler | None:
         return self._handlers.get(method)
+
+
+# ── Caller identity (approvals.* fail-closed gate) ─────────────────
+
+_DELEGATED_CGROUP_ENV = "TRIMUM_DELEGATED_CGROUP_ROOT"
+
+
+@dataclass(frozen=True)
+class PeerCredentials:
+    """对端凭据（pid/uid/gid），来自 AF_UNIX socket 的 SO_PEERCRED。"""
+
+    pid: int
+    uid: int
+    gid: int
+
+
+def peer_credentials_from_socket(conn: Any) -> Optional[PeerCredentials]:
+    """取 AF_UNIX 连接的对端 ucred；非 Unix socket / 异常 / 平台无
+    ``SO_PEERCRED`` ⇒ ``None``（不抛）。"""
+    if conn is None:
+        return None
+    try:
+        if conn.family != stdlib_socket.AF_UNIX:
+            return None
+        raw = conn.getsockopt(
+            stdlib_socket.SOL_SOCKET, stdlib_socket.SO_PEERCRED, 12
+        )
+        pid, uid, gid = struct.unpack("iii", raw)
+    except (OSError, AttributeError, ValueError):
+        return None
+    return PeerCredentials(pid=pid, uid=uid, gid=gid)
+
+
+_current_peer: contextvars.ContextVar[Optional[PeerCredentials]] = (
+    contextvars.ContextVar("trimum_ipc_peer", default=None)
+)
+
+
+def current_peer_credentials() -> Optional[PeerCredentials]:
+    """当前连接的对端凭据（``_dispatch_line`` 在 handler 调用期间设置）。"""
+    return _current_peer.get()
+
+
+def _default_blocked_markers() -> tuple[str, ...]:
+    # 与 desktop/bridge/contract.py 的 _default_blocked_markers 同口径
+    # （Core 不 import desktop 包，两处需保持同步）：
+    # env TRIMUM_DELEGATED_CGROUP_ROOT 非空时用其 strip 值，否则 ("trimum-agent",)。
+    value = os.environ.get(_DELEGATED_CGROUP_ENV)
+    if value is not None and value.strip():
+        return (value.strip(),)
+    return ("trimum-agent",)
+
+
+def approval_caller_authorized(
+    peer: Optional[PeerCredentials] = None,
+    *,
+    euid: Optional[int] = None,
+    proc_root: Path = Path("/proc"),
+    blocked_markers: Optional[tuple[str, ...]] = None,
+) -> bool:
+    """approvals.* 的调用方身份校验（fail-closed，与 Bridge 侧
+    ``contract.authorize_caller`` 同路：SO_PEERCRED pid/uid + cgroup marker）。
+
+    ``peer=None`` 时取 contextvar 当前值（连接建立时由 ``_dispatch_line`` 设置）。
+    逐条 fail-closed：无 peer / uid != euid / pid <= 0 / 读不到
+    ``/proc/<pid>/cgroup`` / cgroup 文本含任一 blocked marker ⇒ ``False``；
+    否则 ``True``。沙箱内 Agent（delegated cgroup）因此不可自批。
+    """
+    if peer is None:
+        peer = _current_peer.get()
+    if peer is None:
+        return False
+    if euid is None:
+        euid = os.geteuid()
+    if peer.uid != euid:
+        return False
+    if peer.pid <= 0:
+        return False
+    try:
+        cgroup_text = (Path(proc_root) / str(peer.pid) / "cgroup").read_text()
+    except (OSError, ValueError):
+        return False
+    markers = (
+        blocked_markers if blocked_markers is not None else _default_blocked_markers()
+    )
+    for marker in markers:
+        if marker and marker in cgroup_text:
+            return False
+    return True
 
 
 # ── IPC Handler ─────────────────────────────────────────────────
@@ -302,6 +395,7 @@ class IpcHandler:
         try:
             conn.settimeout(self.request_timeout)
             loop = asyncio.get_event_loop()
+            peer = peer_credentials_from_socket(conn)
 
             buf = b""
             while True:
@@ -319,7 +413,7 @@ class IpcHandler:
                     line = line.strip()
                     if not line:
                         continue
-                    response = await self._dispatch_line(line)
+                    response = await self._dispatch_line(line, peer=peer)
                     if response:
                         try:
                             await loop.sock_sendall(conn, response.encode("utf-8"))
@@ -333,7 +427,9 @@ class IpcHandler:
             except OSError:
                 pass
 
-    async def _dispatch_line(self, line: bytes) -> str | None:
+    async def _dispatch_line(
+        self, line: bytes, peer: Optional[PeerCredentials] = None
+    ) -> str | None:
         """Parse and dispatch a single JSON-RPC request line."""
         try:
             msg = json.loads(line)
@@ -362,6 +458,7 @@ class IpcHandler:
             err = make_error(req_id, METHOD_NOT_FOUND, f"Method not found: {method}")
             return err if not is_notification else None
 
+        token = _current_peer.set(peer)
         try:
             if asyncio.iscoroutinefunction(handler):
                 result = await handler(params)
@@ -374,6 +471,8 @@ class IpcHandler:
             logger.exception("rpc_handler_error", method=method)
             err = make_error(req_id, INTERNAL_ERROR, str(e))
             return err if not is_notification else None
+        finally:
+            _current_peer.reset(token)
 
         return make_response(req_id, result) if not is_notification else None
 

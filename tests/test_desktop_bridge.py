@@ -495,3 +495,382 @@ def test_method_signatures_match_introspection_xml():
     assert contract.METHOD_SIGNATURES["ResolveApproval"] == "sbss"
     assert xml_methods == contract.METHOD_SIGNATURES
     assert xml_signals == contract.SIGNAL_SIGNATURES
+
+
+# 12. G1 slice 2: resolve_backend + LiveCore（fake rpc，不连真实 socket）------
+
+import desktop.bridge.live as live  # noqa: E402
+
+
+class FakeRpc:
+    """记录 (method, params) 并按脚本返回；可注入一次性异常模拟断线。"""
+
+    def __init__(self):
+        self.calls = []
+        self.connect_attempts = 0
+        self.results = {}
+        self.raise_next = None
+
+    def set_result(self, method, result):
+        self.results[method] = result
+
+    def call(self, method, params=None):
+        self.connect_attempts += 1
+        self.calls.append((method, dict(params or {})))
+        if self.raise_next is not None:
+            exc, self.raise_next = self.raise_next, None
+            raise exc
+        if method in self.results:
+            return self.results[method]
+        if method == "health":
+            return {"status": "ok"}
+        if method in ("agents.list", "approvals.list", "events.history"):
+            return []
+        if method == "agents.get":
+            return None
+        raise AssertionError(f"unexpected rpc: {method}")
+
+
+def _live_core(fake=None):
+    fake = fake or FakeRpc()
+    return live.LiveCore(rpc_factory=lambda: fake), fake
+
+
+def _spawn_result(agent_id="agent-42"):
+    return {"agent_id": agent_id, "status": "initialized", "pid": 4242, "message": ""}
+
+
+def test_resolve_backend_priority(monkeypatch):
+    monkeypatch.delenv(contract.BACKEND_ENV, raising=False)
+    monkeypatch.setattr(contract, "_read_config_value", lambda key: None)
+    assert contract.resolve_backend("live") == "live"
+    assert contract.resolve_backend("LIVE") == "live"  # 大小写不敏感
+    assert contract.resolve_backend() == "mock"  # 全缺省 ⇒ mock
+    assert contract.resolve_backend("bogus") == "mock"  # 坏值 ⇒ mock
+
+    monkeypatch.setenv(contract.BACKEND_ENV, "live")
+    assert contract.resolve_backend(None) == "live"  # env 生效（explicit 为 None）
+    assert contract.resolve_backend() == "live"  # env
+    assert contract.resolve_backend("live") == "live"  # 显式仍压 env
+    assert contract.resolve_backend(" MOCK ") == "mock"  # strip + 大小写
+    # 显式非法值立即回 mock，不再回退 env/config（verify §4 / task-fix ①）
+    assert contract.resolve_backend("bogus") == "mock"
+    assert contract.resolve_backend("") == "mock"
+    assert contract.resolve_backend(123) == "mock"
+    monkeypatch.delenv(contract.BACKEND_ENV, raising=False)
+
+    monkeypatch.setattr(contract, "_read_config_value", lambda key: "live")
+    assert contract.resolve_backend() == "live"  # config
+    monkeypatch.setattr(contract, "_read_config_value", lambda key: "broken")
+    assert contract.resolve_backend() == "mock"  # 坏配置 ⇒ mock（静默）
+    monkeypatch.setattr(contract, "_read_config_value", lambda key: None)
+
+
+def test_create_service_backend_selection(monkeypatch):
+    # 默认（无任何配置）⇒ MockCore
+    monkeypatch.delenv(contract.BACKEND_ENV, raising=False)
+    monkeypatch.setattr(contract, "_read_config_value", lambda key: None)
+    assert isinstance(service.create_service().core, service.MockCore)
+
+    monkeypatch.setenv(contract.BACKEND_ENV, "live")
+    svc = service.create_service()
+    assert isinstance(svc.core, live.LiveCore)
+    monkeypatch.delenv(contract.BACKEND_ENV, raising=False)
+
+    # 显式 core 永远优先
+    explicit = service.MockCore()
+    svc = service.create_service(backend="live", core=explicit)
+    assert svc.core is explicit
+
+
+def test_live_submit_task_calls_spawn_with_exact_env():
+    core, fake = _live_core()
+    fake.set_result("agents.spawn", _spawn_result("agent-42"))
+    task = {
+        "client_request_id": "req-1",
+        "agent_type": "codex",
+        "prompt": "fix the bug in /home/u/proj",
+        "cwd": "/home/u/proj",
+        "metadata": {"workspace": "/home/u/proj"},
+    }
+    result = core.submit_task(_caller(), task)
+    assert result == {"request_id": "req-1", "run_id": "agent-42"}
+    assert fake.calls[0][0] == "agents.spawn"
+    assert fake.calls[0][1] == {
+        "agent_type": "codex",
+        "config": {
+            "env": {
+                "TRIMUM_TASK": "fix the bug in /home/u/proj",
+                "TRIMUM_WORKSPACE": "/home/u/proj",
+                "TRIMUM_CLIENT_REQUEST_ID": "req-1",
+            }
+        },
+    }
+
+
+def test_live_submit_task_failure_maps_to_error():
+    core, fake = _live_core()
+    task = {
+        "client_request_id": "req-x",
+        "agent_type": "codex",
+        "prompt": "p",
+        "cwd": None,
+        "metadata": None,
+    }
+    # RPC 异常 ⇒ Unavailable
+    fake.raise_next = OSError("connect: /run/user/123/trimum.sock: no such file")
+    with pytest.raises(contract.BridgeError) as exc:
+        core.submit_task(_caller(), task)
+    assert exc.value.name == contract.ERROR_UNAVAILABLE
+    # 异常消息脱敏：不含路径
+    assert "/run/user" not in exc.value.message
+    # 无 agent_id ⇒ Internal
+    fake.set_result("agents.spawn", {"status": "initialized"})
+    with pytest.raises(contract.BridgeError) as exc2:
+        core.submit_task(_caller(), dict(task, client_request_id="req-y"))
+    assert exc2.value.name == contract.ERROR_INTERNAL
+
+
+def test_live_run_snapshot_status_mapping():
+    core, fake = _live_core()
+    fake.set_result("agents.spawn", _spawn_result("a1"))
+    core.submit_task(
+        _caller(),
+        {"client_request_id": "r1", "agent_type": "codex",
+         "prompt": "p", "cwd": None, "metadata": None},
+    )
+    for raw, expected in [
+        ("initialized", "running"),
+        ("waiting_tool", "running"),
+        ("running", "running"),
+        ("completed", "completed"),
+        ("failed", "failed"),
+        ("stopped", "cancelled"),
+    ]:
+        fake.set_result(
+            "agents.get",
+            {"agent_id": "a1", "agent_type": "codex", "status": raw, "uptime": 5.0},
+        )
+        assert core.run_snapshot(_caller(), "a1").status == expected
+
+    fake.set_result(
+        "agents.get",
+        {"agent_id": "a1", "agent_type": "codex", "status": "completed", "uptime": 9.0},
+    )
+    assert core.run_snapshot(_caller(), "a1").exit_code == 0
+    fake.set_result(
+        "agents.get",
+        {"agent_id": "a1", "agent_type": "codex", "status": "failed", "uptime": 9.0},
+    )
+    assert core.run_snapshot(_caller(), "a1").exit_code is None  # 无真实退出码
+
+    fake.set_result("agents.get", None)
+    with pytest.raises(contract.BridgeError) as exc:
+        core.run_snapshot(_caller(), "a1")
+    assert exc.value.name == contract.ERROR_NOT_FOUND
+
+
+def test_live_cancel_run_paths():
+    core, fake = _live_core()
+    fake.set_result("agents.get", {"agent_id": "a", "status": "running"})
+    fake.set_result("agents.stop", {"success": True})
+    assert core.cancel_run(_caller(), "a") == {"cancelled": True}
+
+    fake.set_result("agents.get", {"agent_id": "a", "status": "stopped"})
+    with pytest.raises(contract.BridgeError) as exc:
+        core.cancel_run(_caller(), "a")
+    assert exc.value.name == contract.ERROR_CONFLICT
+
+    fake.set_result("agents.get", {"agent_id": "a", "status": "completed"})
+    with pytest.raises(contract.BridgeError) as exc:
+        core.cancel_run(_caller(), "a")
+    assert exc.value.name == contract.ERROR_CONFLICT
+
+    fake.set_result("agents.get", None)
+    with pytest.raises(contract.BridgeError) as exc:
+        core.cancel_run(_caller(), "a")
+    assert exc.value.name == contract.ERROR_NOT_FOUND
+
+    fake.set_result("agents.get", {"agent_id": "a", "status": "running"})
+    fake.set_result("agents.stop", {"success": False})
+    with pytest.raises(contract.BridgeError) as exc:
+        core.cancel_run(_caller(), "a")
+    assert exc.value.name == contract.ERROR_CONFLICT
+
+
+def test_live_status_healthy_and_degraded():
+    core, fake = _live_core()
+    fake.set_result(
+        "agents.list",
+        [{"agent_id": "a1", "status": "running"},
+         {"agent_id": "a2", "status": "completed"}],
+    )
+    fake.set_result("approvals.list", [{"id": "p1"}, {"id": "p2"}])
+    snap = core.status(_caller())
+    assert snap.backend == "live"
+    assert snap.core_connected is True
+    assert snap.degraded is False
+    assert snap.running_count == 1
+    assert snap.pending_approvals == 2
+
+    def broken(method, params=None):
+        raise ConnectionError("socket dead /run/user/99/trimum.sock")
+
+    fake.call = broken
+    snap = core.status(_caller())
+    assert snap.core_connected is False
+    assert snap.degraded is True
+    assert snap.running_count == 0
+    assert snap.pending_approvals == 0
+    assert snap.detail == "core unreachable"
+    assert "/run/user" not in snap.detail
+
+
+def test_live_poll_once_signals_and_failure():
+    core, fake = _live_core()
+    fake.set_result(
+        "events.history",
+        [
+            {"event_type": "agent.status_changed",
+             "payload": {"agent_id": "a1", "status": "running"}},
+            {"event_type": "approval.required", "payload": {"approval_id": "p1"}},
+            {"event_type": "system.heartbeat", "payload": {}},
+        ],
+    )
+    first = core.poll_once()
+    assert ("RunChanged", "a1") in first
+    assert ("ApprovalPending", "p1") in first
+    assert all(name in ("RunChanged", "ApprovalPending") for name, _ in first)
+    assert core.poll_once() == []  # 无变化
+
+    def broken(method, params=None):
+        raise ConnectionError("down")
+
+    fake.call = broken
+    assert core.poll_once() == []  # 失败不抛
+
+
+def test_live_projections_have_no_forbidden_keys():
+    core, fake = _live_core()
+    fake.set_result("agents.spawn", _spawn_result("a1"))
+    core.submit_task(
+        _caller(),
+        {"client_request_id": "r1", "agent_type": "codex",
+         "prompt": "SECRET-PROMPT", "cwd": "/home/u/secret", "metadata": None},
+    )
+    fake.set_result(
+        "agents.get",
+        {"agent_id": "a1", "agent_type": "codex", "status": "running"},
+    )
+    for payload in (
+        core.capabilities(_caller()),
+        core.status(_caller()),
+        core.run_snapshot(_caller(), "a1"),
+    ):
+        text = contract.dump(payload)
+        _assert_no_forbidden_keys(json.loads(text))
+        assert "SECRET-PROMPT" not in text
+        assert "/home/u/secret" not in text
+
+
+def test_live_approval_open_resolve_via_core_rpc():
+    core, fake = _live_core()
+    fake.set_result(
+        "approvals.open",
+        {
+            "ok": True,
+            "challenge": "ch-1",
+            "approval": {
+                "id": "p1", "agent_id": "a1", "tool": "shell",
+                "command": "rm -rf /tmp/x", "cwd": "/home/u",
+                "risk_level": "high", "reason": "rm is destructive",
+                "created_at": 1.0, "expires_at": 2.0, "status": "pending",
+            },
+        },
+    )
+    snap = core.open_approval(_caller(), "p1")
+    text = contract.dump(snap)
+    _assert_no_forbidden_keys(json.loads(text))
+    assert "rm -rf" not in text
+    assert "/home/u" not in text
+    assert "ch-1" not in text  # challenge 是内部字段，不上 D-Bus wire
+    assert snap.status == "pending"
+
+    fake.set_result(
+        "approvals.resolve",
+        {
+            "ok": True,
+            "approval": {
+                "id": "p1", "agent_id": "a1", "tool": "shell",
+                "command": "rm -rf /tmp/x", "cwd": "/home/u",
+                "risk_level": "high", "reason": "rm is destructive",
+                "created_at": 1.0, "expires_at": 2.0, "status": "approved",
+            },
+        },
+    )
+    # 空 challenge ⇒ Bridge 用最近 open 拿到的挑战回填
+    resolved = core.resolve_approval(_caller(), "p1", True, "")
+    assert resolved.status == "accepted"
+    method, params = fake.calls[-1]
+    assert method == "approvals.resolve"
+    assert params == {"approval_id": "p1", "accepted": True, "challenge": "ch-1"}
+
+
+def test_live_error_mapping_forbidden_conflict_not_found():
+    core, fake = _live_core()
+    for error, expected in [
+        ("forbidden", contract.ERROR_FORBIDDEN),
+        ("conflict", contract.ERROR_CONFLICT),
+        ("not_found", contract.ERROR_NOT_FOUND),
+    ]:
+        fake.set_result("approvals.resolve", {"ok": False, "error": error})
+        with pytest.raises(contract.BridgeError) as exc:
+            core.resolve_approval(_caller(), f"p-{error}", True, "ch")
+        assert exc.value.name == expected
+    fake.set_result("approvals.resolve", {"ok": False, "error": "weird"})
+    with pytest.raises(contract.BridgeError) as exc:
+        core.resolve_approval(_caller(), "p-weird", True, "ch")
+    assert exc.value.name == contract.ERROR_INTERNAL
+
+    fake.set_result("approvals.open", {"ok": False, "error": "not_found"})
+    with pytest.raises(contract.BridgeError) as exc:
+        core.open_approval(_caller(), "missing")
+    assert exc.value.name == contract.ERROR_NOT_FOUND
+
+    # ④c：Core 未授权（SO_PEERCRED/cgroup 校验失败）⇒ open 也映射 Forbidden
+    fake.set_result("approvals.open", {"ok": False, "error": "forbidden"})
+    with pytest.raises(contract.BridgeError) as exc:
+        core.open_approval(_caller(), "denied")
+    assert exc.value.name == contract.ERROR_FORBIDDEN
+
+
+def test_service_handle_with_live_core():
+    core, fake = _live_core()
+    fake.set_result("agents.spawn", _spawn_result("agent-42"))
+    svc = service.BridgeService(core=core)
+    result = json.loads(svc.handle("SubmitTask", _task_json("req-9"), caller=_caller()))
+    assert result == {"request_id": "req-9", "run_id": "agent-42"}
+    caps = json.loads(svc.handle("GetCapabilities", caller=_caller()))
+    assert caps["backend"] == "live"
+
+    fake.set_result(
+        "agents.get",
+        {"agent_id": "agent-42", "agent_type": "shell", "status": "running",
+         "uptime": 1.0},
+    )
+    snap = json.loads(svc.handle("GetRunSnapshot", "agent-42", caller=_caller()))
+    assert snap["status"] == "running"
+    assert snap["request_id"] == "req-9"
+    _assert_no_forbidden_keys(snap)
+
+
+def test_service_poll_once_mock_and_live():
+    assert service.BridgeService().poll_once() == []  # Mock 无变化
+    core, fake = _live_core()
+    fake.set_result(
+        "events.history",
+        [{"event_type": "x", "payload": {"agent_id": "a1"}}],
+    )
+    svc = service.BridgeService(core=core)
+    assert svc.poll_once() == [("RunChanged", "a1")]
+    assert svc.poll_once() == []

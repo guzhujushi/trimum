@@ -1,4 +1,5 @@
-"""Desktop Bridge service: Mock Core, unified handler, optional Gio shell.
+"""Desktop Bridge service: Mock Core (default) / Live Core (G1 slice 2),
+unified handler, optional Gio shell.
 
 Import rules (G1 slice 1, frozen):
 
@@ -47,6 +48,7 @@ __all__ = [
     "INTROSPECTION_XML",
     "MockCore",
     "BridgeService",
+    "create_service",
     "run_dbus_service",
     "main",
 ]
@@ -305,6 +307,28 @@ class BridgeService:
     def idle_timeout(self) -> float:
         return self._idle_timeout
 
+    def poll_once(self) -> list[tuple[str, str]]:
+        """New-event source for signal emission.
+
+        Only LiveCore has one (``events.history``); MockCore (and any core
+        without the method) yields ``[]`` — Mock behavior is unchanged.
+        Never raises: a failed poll must not fail a D-Bus method call.
+        """
+        fn = getattr(self._core, "poll_once", None)
+        if not callable(fn):
+            return []
+        try:
+            result = fn()
+        except Exception:
+            return []
+        if not isinstance(result, list):
+            return []
+        pairs: list[tuple[str, str]] = []
+        for item in result:
+            if isinstance(item, tuple) and len(item) == 2:
+                pairs.append((str(item[0]), str(item[1])))
+        return pairs
+
     def handle(self, method: str, *args: Any, caller: Caller) -> str:
         if method == "GetCapabilities":
             self._require_args("GetCapabilities", args, 0)
@@ -362,11 +386,36 @@ class BridgeService:
         return contract.dump(self._core.open_approval(_INTERNAL_CALLER, approval_id))
 
 
+def create_service(
+    backend: Optional[str] = None,
+    *,
+    core: Optional[Any] = None,
+    idle_timeout: Optional[float] = None,
+) -> BridgeService:
+    """Assemble a BridgeService.
+
+    An explicit ``core`` wins. Otherwise ``contract.resolve_backend(backend)``
+    decides: ``"mock"`` (the default for missing/broken config) builds a
+    MockCore; ``"live"`` lazily imports and builds LiveCore — the default mock
+    path never touches ``trimum_core``.
+    """
+    if core is None:
+        selected = contract.resolve_backend(backend)
+        if selected == "live":
+            from .live import LiveCore
+
+            core = LiveCore()
+        else:
+            core = MockCore(idle_timeout=idle_timeout)
+    return BridgeService(core=core, idle_timeout=idle_timeout)
+
+
 def run_dbus_service(
     bus_name: str = contract.BUS_NAME,
     object_path: str = contract.OBJECT_PATH,
     interface: str = contract.INTERFACE,
     idle_timeout: Optional[float] = None,
+    backend: Optional[str] = None,
 ) -> int:
     """Own the bus name on the session bus and serve the Bridge.
 
@@ -380,7 +429,7 @@ def run_dbus_service(
         print("SKIP: PyGObject not available")
         return 2
 
-    service = BridgeService(idle_timeout=idle_timeout)
+    service = create_service(backend, idle_timeout=idle_timeout)
     idle_seconds = service.idle_timeout
     state = {"last_activity": time.monotonic(), "inflight": 0}
     name_error = {"error": None}
@@ -474,10 +523,31 @@ def run_dbus_service(
         loop.quit()
 
     def _idle_tick() -> bool:
+        _poll_and_emit()
         if state["inflight"] == 0 and time.monotonic() - state["last_activity"] >= idle_seconds:
             loop.quit()
             return False
         return True
+
+    def _poll_and_emit() -> None:
+        """Push LiveCore's new events as D-Bus signals; swallow every failure
+        (a stale poll must never take down the main loop or a method call)."""
+        try:
+            pairs = service.poll_once()
+        except Exception:
+            return
+        for signal_name, ref_id in pairs:
+            try:
+                if signal_name == "RunChanged":
+                    _emit(connection, "RunChanged", service.run_changed_payload(ref_id))
+                elif signal_name == "ApprovalPending":
+                    _emit(connection, "ApprovalPending", service.approval_pending_payload(ref_id))
+                else:
+                    continue
+            except Exception:
+                # Stale id (agent already gone / approval already decided):
+                # skip this signal; the next snapshot is authoritative.
+                continue
 
     try:
         connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -519,13 +589,19 @@ def run_dbus_service(
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="desktop.bridge.service",
-        description="Trimum Desktop Bridge (D-Bus service, Mock Core)",
+        description="Trimum Desktop Bridge (D-Bus service, mock/live Core)",
     )
     parser.add_argument(
         "--idle-timeout",
         type=float,
         default=None,
         help="idle seconds before exit (default 60; env/config can override)",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=["mock", "live"],
+        default=None,
+        help="core backend (default: resolved from env/config, fallback mock)",
     )
     parser.add_argument(
         "--print-contract",
@@ -554,7 +630,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         }
         print(contract.dump(payload))
         return 0
-    return run_dbus_service(idle_timeout=args.idle_timeout)
+    return run_dbus_service(idle_timeout=args.idle_timeout, backend=args.backend)
 
 
 if __name__ == "__main__":

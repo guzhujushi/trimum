@@ -92,6 +92,10 @@ DELEGATED_CGROUP_CONFIG_KEY = "desktop.bridge.delegated_cgroup_root"
 RUN_START_DELAY_SECONDS = 1.0  # Mock: queued -> running after 1s (time-based)
 BRIDGE_VERSION = "0.1.0"
 
+# Backend selection (G1 slice 2): explicit > env > config > "mock".
+BACKEND_ENV = "TRIMUM_BRIDGE_BACKEND"
+BACKEND_CONFIG_KEY = "desktop.bridge.backend"
+
 # Internal field bounds (not part of the public constant surface).
 MAX_ID_LEN = 128
 MAX_AGENT_TYPE_LEN = 64
@@ -494,6 +498,35 @@ def resolve_idle_timeout(explicit: Optional[float] = None) -> float:
         if value is not None:
             return value
     return DEFAULT_IDLE_TIMEOUT
+
+
+def resolve_backend(explicit: Optional[str] = None) -> str:
+    """Resolve the Core backend: explicit > TRIMUM_BRIDGE_BACKEND env >
+    ``desktop.bridge.backend`` config > ``"mock"``.
+
+    An explicit value is authoritative: ``"mock"`` / ``"live"``
+    (case-insensitive, surrounding whitespace ignored) are accepted; any
+    other explicit value (non-str, empty, unknown) immediately returns
+    ``"mock"`` without consulting env/config.  Only when ``explicit`` is
+    ``None`` are env and config consulted in order; a missing or malformed
+    value at either level silently falls through to the next level.
+    """
+    if explicit is not None:
+        if isinstance(explicit, str):
+            value = explicit.strip().lower()
+            if value in ("mock", "live"):
+                return value
+        return "mock"
+    candidates = (
+        os.environ.get(BACKEND_ENV),
+        _read_config_value(BACKEND_CONFIG_KEY),
+    )
+    for candidate in candidates:
+        if isinstance(candidate, str):
+            value = candidate.strip().lower()
+            if value in ("mock", "live"):
+                return value
+    return "mock"
 
 
 # --- Serialization ----------------------------------------------------------

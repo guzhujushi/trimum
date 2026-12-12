@@ -22,9 +22,12 @@ import hashlib
 import os
 import time
 import uuid
+import math
+import secrets
+import threading
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .paths import data_dir
 
@@ -382,11 +385,119 @@ class ApprovalStore:
             raise
 
 
+# ---------------------------------------------------------------------------
+# Desktop Bridge 一次性挑战（G1 第二片）
+# ---------------------------------------------------------------------------
+
+CHALLENGE_DEFAULT_TTL_SECONDS = 120.0
+CHALLENGE_TTL_CONFIG_KEY = "desktop.bridge.approval_challenge_ttl_seconds"
+
+
+class ApprovalChallenges:
+    """`approvals.open/resolve` 的内存一次性挑战表（G1 第二片）。
+
+    口径：
+    - `issue()` = `secrets.token_urlsafe(32)`；同 id 再次 issue 覆盖旧挑战（新的生效）。
+    - `verify_and_consume()` 一次性：无论 token 是否匹配，验证一次即消费；
+      错 id / 错 token / TTL 过期 / 类型错 ⇒ False（fail-closed），常数时间比较，不抛。
+    - TTL 优先级：显式参数 > 配置 `desktop.bridge.approval_challenge_ttl_seconds` >
+      120.0；缺失 / 坏值静默走默认（不抛）。
+    - 不落盘：daemon 进程生命周期即边界，重启后所有挑战自然失效。
+    - 本模块顶层不 import `api_server`（避免环）。
+    """
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._clock = clock or time.time
+        self._ttl = self._resolve_ttl(ttl_seconds)
+        # approval_id -> (token, issued_at)
+        self._entries: dict[str, tuple[str, float]] = {}
+
+    @property
+    def ttl_seconds(self) -> float:
+        return self._ttl
+
+    def issue(self, approval_id: str) -> str:
+        """签发一次性挑战；同 id 覆盖旧挑战。空 id / 类型错 ⇒ ""（不抛）。"""
+        if not isinstance(approval_id, str) or not approval_id:
+            return ""
+        token = secrets.token_urlsafe(32)
+        now = float(self._clock())
+        with self._lock:
+            self._prune(now)
+            self._entries[approval_id] = (token, now)
+        return token
+
+    def verify_and_consume(self, approval_id: str, challenge: str) -> bool:
+        """一次性校验：消费优先（错 token 也消费），常数时间比较，TTL 过期 ⇒ False。"""
+        if not isinstance(approval_id, str) or not approval_id:
+            return False
+        if not isinstance(challenge, str) or not challenge:
+            return False
+        with self._lock:
+            entry = self._entries.pop(approval_id, None)
+            if entry is None:
+                return False
+            token, issued_at = entry
+            if float(self._clock()) - issued_at > self._ttl:
+                return False
+            return secrets.compare_digest(token, challenge)
+
+    def discard(self, approval_id: str) -> None:
+        """丢弃一个挑战（幂等、不抛）。"""
+        if not isinstance(approval_id, str) or not approval_id:
+            return
+        with self._lock:
+            self._entries.pop(approval_id, None)
+
+    # ------------------------------------------------------------------
+    # 内部
+    # ------------------------------------------------------------------
+
+    def _prune(self, now: float) -> None:
+        expired = [
+            key
+            for key, (_, issued_at) in self._entries.items()
+            if now - issued_at > self._ttl
+        ]
+        for key in expired:
+            del self._entries[key]
+
+    def _resolve_ttl(self, ttl_seconds: float | None) -> float:
+        """TTL 优先级：显式参数 > 配置 > 120.0；任何坏值静默走下一档（不抛）。"""
+        for raw in (ttl_seconds, self._config_ttl()):
+            if raw is None:
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(value) and value > 0:
+                return value
+        return CHALLENGE_DEFAULT_TTL_SECONDS
+
+    def _config_ttl(self) -> Any:
+        try:
+            from .config import Config
+
+            return Config().get(CHALLENGE_TTL_CONFIG_KEY, None)
+        except Exception:
+            return None
+
+
 __all__ = [
     "ApprovalRequest",
+    "ApprovalChallenges",
     "ApprovalStore",
     "load_allow_rules",
     "match_allow_rules",
+    "CHALLENGE_DEFAULT_TTL_SECONDS",
+    "CHALLENGE_TTL_CONFIG_KEY",
     "DEFAULT_TTL_SECONDS",
     "STATUS_PENDING",
     "STATUS_APPROVED",

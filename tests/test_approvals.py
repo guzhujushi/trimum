@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from trimum_core.approvals import (  # noqa: E402
+    ApprovalChallenges,
     ApprovalStore,
     load_allow_rules,
     DEFAULT_TTL_SECONDS,
@@ -242,3 +243,97 @@ def test_claim_once_does_not_pollute_pending_listing(tmp_path):
     assert store.claim_once("k") is True
     assert store.list_pending() == []
     assert [p for p in store.directory.glob("*.json")] == []  # 非递归：令牌在 claims/ 子目录
+
+
+# ---------------------------------------------------------------------------
+# ApprovalChallenges（G1 第二片）：一次性 / TTL / 覆盖 / discard / 并发
+# ---------------------------------------------------------------------------
+
+
+def test_challenges_issue_and_verify_once():
+    c = ApprovalChallenges(clock=lambda: 1000.0)
+    token = c.issue("a1")
+    assert isinstance(token, str) and len(token) >= 32
+    assert c.verify_and_consume("a1", token) is True
+    # 一次性：第二次（即便 token 相同）必 False
+    assert c.verify_and_consume("a1", token) is False
+
+
+def test_challenges_wrong_id_does_not_consume():
+    c = ApprovalChallenges(clock=lambda: 1000.0)
+    token = c.issue("a1")
+    # 错 id 不消费 a1
+    assert c.verify_and_consume("a2", token) is False
+    # 但错 token 会消费（一次性 fail-closed）：之后连正确 token 也不放行
+    assert c.verify_and_consume("a1", "wrong-token") is False
+    assert c.verify_and_consume("a1", token) is False
+
+
+def test_challenges_ttl_expires():
+    now = [1000.0]
+    c = ApprovalChallenges(ttl_seconds=30.0, clock=lambda: now[0])
+    token = c.issue("a1")
+    now[0] = 1029.0
+    assert c.verify_and_consume("a1", token) is True
+    now[0] = 1030.0
+    token = c.issue("a1")
+    now[0] = 1030.0 + 30.5  # 过 TTL（严格大于 30.0）
+    assert c.verify_and_consume("a1", token) is False
+
+
+def test_challenges_reissue_overwrites_old():
+    c = ApprovalChallenges(clock=lambda: 1000.0)
+    old = c.issue("a1")
+    new = c.issue("a1")
+    assert old != new
+    # 旧挑战已被覆盖：验证旧 token 失败（并消费掉该 id）
+    assert c.verify_and_consume("a1", old) is False
+    assert c.verify_and_consume("a1", new) is False
+
+
+def test_challenges_discard_idempotent():
+    c = ApprovalChallenges(clock=lambda: 1000.0)
+    token = c.issue("a1")
+    c.discard("a1")
+    assert c.verify_and_consume("a1", token) is False
+    c.discard("a1")  # 重复 discard 不抛
+    c.discard("missing")  # 不存在不抛
+    c.discard("")  # 空 id 不抛
+
+
+def test_challenges_bad_inputs_never_raise():
+    c = ApprovalChallenges(clock=lambda: 1000.0)
+    assert c.issue("") == ""
+    assert c.issue(123) == ""  # 类型错不抛
+    assert c.verify_and_consume("", "x") is False
+    assert c.verify_and_consume("a1", "") is False
+    assert c.verify_and_consume(None, "x") is False
+    assert c.verify_and_consume("a1", 5) is False
+
+
+def test_challenges_ttl_resolution(tmp_path, monkeypatch):
+    _make_home(tmp_path, monkeypatch)  # 隔离配置：无 desktop.bridge 键
+    assert ApprovalChallenges(ttl_seconds=7.5).ttl_seconds == 7.5  # 显式最高
+    assert ApprovalChallenges(ttl_seconds="abc").ttl_seconds == 120.0  # 坏值静默
+    assert ApprovalChallenges(ttl_seconds=-1).ttl_seconds == 120.0  # 非正静默
+    assert ApprovalChallenges().ttl_seconds == 120.0  # 配置缺失静默走默认
+
+
+def test_challenges_concurrent_single_winner():
+    import threading
+
+    c = ApprovalChallenges(clock=lambda: 1000.0)
+    token = c.issue("a1")
+    results = []
+    barrier = threading.Barrier(8)
+
+    def worker():
+        barrier.wait()
+        results.append(c.verify_and_consume("a1", token))
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results.count(True) == 1  # 8 个线程各拿一次，只有一个真

@@ -30,7 +30,14 @@ from .models import (
 from .tool_gateway import ToolGateway
 from .runtime_adapter import execute_with_runtime
 from .runtime_contract import RuntimeEntry
-from .approvals import ApprovalStore
+from .approvals import (
+    ApprovalChallenges,
+    ApprovalStore,
+    STATUS_APPROVED,
+    STATUS_DENIED,
+    STATUS_PENDING,
+    STATUS_EXPIRED,
+)
 from .behavior_monitor import BehaviorMonitor
 from .audit_store import AuditStore
 from .learning_engine import LearningEngine
@@ -40,7 +47,11 @@ from .context_manager import ContextManager
 from .agent_manager import AgentManager
 from .config import Config, ensure_dirs
 from .logger import setup_logging, get_logger
-from .ipc_handler import IpcHandler, IpcUnavailableError
+from .ipc_handler import (
+    IpcHandler,
+    IpcUnavailableError,
+    approval_caller_authorized,
+)
 from .workflow_event_driver import WorkflowEventDriver
 from .workflow_runtime import WorkflowRuntime
 from .http_auth import ADMIN_TOKEN_HEADER, MIN_TOKEN_LENGTH, check_admin_token
@@ -81,6 +92,11 @@ class AppState:
         self.audit_store = AuditStore()
         # 学习反馈环：BehaviorMonitor 喂数据 → LearningEngine 出规则
         self.learning_engine = LearningEngine(monitor=self.behavior_monitor)
+        # 审批存储提升到 AppState：ToolGateway 与 G1 第二片的 approvals.* IPC 路由
+        # 共用同一份落盘（同一构造口径，语义不变）。
+        self.approval_store = ApprovalStore()
+        # G1 第二片：桌面 bridge 审批一次性挑战（内存，daemon 生命周期即边界）。
+        self.approval_challenges = ApprovalChallenges()
         self.tool_gateway = ToolGateway(
             self.policy,
             llm_policy=self.llm_policy,
@@ -89,7 +105,7 @@ class AppState:
             event_bus=self.event_bus,
             audit_store=self.audit_store,
             learning_engine=self.learning_engine,
-            approval_store=ApprovalStore(),
+            approval_store=self.approval_store,
         )
         self.agent_manager = AgentManager(
             max_agents=config.max_agents,
@@ -377,6 +393,73 @@ def _run_learning(state: AppState, inject: bool = False) -> dict:
     }
 
 
+def register_approval_routes(router, store, challenges, *, authorizer=None) -> None:
+    """Desktop Bridge（G1 第二片）：approvals.list/open/resolve 三个 IPC 路由。
+
+    调用方身份校验（fail-closed）：三个 approvals.* 方法第一步都先过
+    SO_PEERCRED（pid/uid）+ `/proc/<pid>/cgroup` delegated marker 校验
+    （`authorizer` 缺省为 `ipc_handler.approval_caller_authorized`，与
+    Bridge 侧 `contract.authorize_caller` 同路）；沙箱内 Agent（delegated
+    cgroup）不可自批，未授权调用一律返回 `{"ok": false, "error": "forbidden"}`
+    ——open 不签发挑战、resolve 不消费挑战、不碰 `store.decide`。
+    授权通过后：只复用现有 ApprovalStore，裁决一律走 `store.decide`
+    （fail-closed），挑战一次性（verify_and_consume）；所有错误路径返回
+    ok:false 字典、不抛异常，不转成 JSON-RPC error。
+    """
+    if authorizer is None:
+        authorizer = approval_caller_authorized
+
+    @router.register("approvals.list")
+    async def rpc_approvals_list(params: dict) -> list:
+        if not authorizer():
+            return {"ok": False, "error": "forbidden"}
+        del params
+        return [record.to_dict() for record in store.list_pending()]
+
+    @router.register("approvals.open")
+    async def rpc_approvals_open(params: dict) -> dict:
+        if not authorizer():
+            return {"ok": False, "error": "forbidden"}
+        approval_id = params.get("approval_id")
+        if not isinstance(approval_id, str) or not approval_id:
+            return {"ok": False, "error": "not_found"}
+        record = store.get(approval_id)
+        if record is None or record.status == STATUS_EXPIRED or record.is_expired():
+            return {"ok": False, "error": "not_found"}
+        challenge = challenges.issue(approval_id)
+        return {"ok": True, "approval": record.to_dict(), "challenge": challenge}
+
+    @router.register("approvals.resolve")
+    async def rpc_approvals_resolve(params: dict) -> dict:
+        if not authorizer():
+            return {"ok": False, "error": "forbidden"}
+        approval_id = params.get("approval_id")
+        accepted = params.get("accepted")
+        challenge = params.get("challenge")
+        if (
+            not isinstance(approval_id, str)
+            or not approval_id
+            or not isinstance(accepted, bool)
+            or not isinstance(challenge, str)
+        ):
+            return {"ok": False, "error": "invalid_argument"}
+        if not challenges.verify_and_consume(approval_id, challenge):
+            return {"ok": False, "error": "forbidden"}
+        record = store.get(approval_id)
+        if record is None:
+            return {"ok": False, "error": "conflict", "status": "not_found"}
+        if record.status != STATUS_PENDING:
+            return {"ok": False, "error": "conflict", "status": record.status}
+        decided = store.decide(approval_id, approved=accepted, decided_by="desktop-bridge")
+        if decided is None or decided.status not in (STATUS_APPROVED, STATUS_DENIED):
+            return {
+                "ok": False,
+                "error": "conflict",
+                "status": (decided.status if decided is not None else "unknown"),
+            }
+        return {"ok": True, "approval": decided.to_dict()}
+
+
 def _register_ipc_routes(ipc: IpcHandler, state: AppState) -> None:
     """Register all JSON-RPC methods for the IPC handler."""
     router = ipc.router
@@ -504,6 +587,9 @@ def _register_ipc_routes(ipc: IpcHandler, state: AppState) -> None:
     @router.register("security.revoke")
     async def rpc_security_revoke(params: dict) -> dict:
         return _revoke_jit_token(state, str(params.get("token_id", "")))
+
+    # G1 第二片：desktop bridge 的 approvals.* 三路由（抽成独立函数便于单测）
+    register_approval_routes(router, state.approval_store, state.approval_challenges)
 
 
 def create_app(config: Config) -> FastAPI:

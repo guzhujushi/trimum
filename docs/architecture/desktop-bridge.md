@@ -111,3 +111,74 @@ D-Bus 错误名（**只有这 6 个，不许自创**）：
   重连方必须主动 `GetStatus` / `GetRunSnapshot` 拉权威态，不得依赖信号补播。
 - Mock 的 run 永不进入 `completed`/`failed`（无执行）；`exit_code` 恒为 `null` 直到 live 接线。
 - 幂等表与全部状态都是进程级：进程随空闲超时退出即清零（契约允许，调用方重试需容忍）。
+
+## 11. live 接线与残余风险（G1 第二片，2026-12-12 追加）
+
+> 本节为追加记录；§1–§10 为 G1 第一片冻结内容，不改写。
+
+### 11.1 live 接线方式
+
+- **只复用现有 IPC，不另建执行通道**：`desktop/bridge/live.py` 的 `LiveCore` 与
+  `MockCore` 同接口（capabilities / status / submit_task / cancel_run / run_snapshot /
+  open_approval / resolve_approval / invoke_desktop_action），但每个动作只经
+  `RpcClient.call` 调 Core 已有 RPC，白名单方法为
+  `health` / `agents.spawn` / `agents.get` / `agents.stop` / `agents.list` /
+  `events.history` / `approvals.list` / `approvals.open` / `approvals.resolve`。
+  `desktop/` 下不得出现 `subprocess` / `os.system` / `shell=True`（`tests/test_desktop_security.py`
+  有源码级断言）。`submit_task` 只发 `agents.spawn`（`config.env` 恰好三键
+  `TRIMUM_TASK` / `TRIMUM_WORKSPACE` / `TRIMUM_CLIENT_REQUEST_ID`），
+  **run_id = Core 返回的 agent_id**；Bridge 本地不起任何进程。
+- **backend 选择（默认仍 mock）**：`contract.resolve_backend(explicit)`，优先级
+  显式参数 > env `TRIMUM_BRIDGE_BACKEND` > Config `desktop.bridge.backend` > `"mock"`；
+  只接受 `mock` / `live`（大小写不敏感），其它 / 缺失 / 配置坏 ⇒ 静默 `"mock"`。
+  `service.create_service(backend=None, *, core=None)` 装配：显式 `core=` 永远优先；
+  `main()` 的 `--backend {mock,live}` 默认 None = `resolve_backend()`。
+- **审批链路（§8 的 live 前提落地）**：Core 侧新增 `ApprovalChallenges`
+  （`token_urlsafe(32)`、同 id 覆盖、`verify_and_consume` 一次性 + TTL + 常数时间比较、
+  线程安全；TTL 读 `desktop.bridge.approval_challenge_ttl_seconds`，缺失/坏值静默 120.0）
+  与 `approvals.list` / `approvals.open` / `approvals.resolve` 三条 IPC 路由
+  （`register_approval_routes`；resolve 必须经 `ApprovalStore`，成功记录
+  `decided_by="desktop-bridge"`）。Core 侧 approvals.* 另先过调用方身份校验
+  （fail-closed，与 Bridge 侧 `contract.authorize_caller` 同路：SO_PEERCRED
+  pid/uid + `/proc/<pid>/cgroup` delegated marker 检查，marker 默认
+  `trimum-agent`、env `TRIMUM_DELEGATED_CGROUP_ROOT` 可覆盖）：未授权一律返回
+  `{"ok": false, "error": "forbidden"}`，open 不签发挑战、resolve 不消费挑战、
+  不碰 `store.decide` —— 沙箱内 Agent（delegated cgroup）不可自批。
+  Bridge 侧 `open_approval` 拿到的 challenge
+  **只留 Bridge 进程内**（wire schema 无该字段，冻结）：`ResolveApproval` 的
+  空 challenge 由本进程回填最近一次 open 的挑战，最终由 Core 校验裁决；
+  challenge 错 / 已用 / 过期 ⇒ `Forbidden`，非 pending ⇒ `Conflict`，
+  不存在 ⇒ `NotFound`。至此 §8「live 接线前 challenge 不得视为可信授权」的限制解除——
+  但 Core 仍是最终授权方（§7 不变）。
+- **信号轮询**：LiveCore 新增 `poll_once()`，拉一次 `events.history(limit=50)`，
+  只产出冻结的 `RunChanged` / `ApprovalPending` 两类待发信号，进程内按
+  (信号, id) 去重，无变化返回 `[]`；任何失败静默返回 `[]`（只记日志），
+  绝不拖垮 D-Bus 方法。`sequence` 仍是 Bridge 侧唯一单调计数器。
+- **失败语义**：连接异常 / `RpcError` ⇒ 固定脱敏串 `Unavailable`（绝不内嵌异常
+  文本 / 路径 / 参数）；单次方法调用最多一次连接尝试，不内部重试；
+  `status` 断线时不抛，返回 `core_connected=false, degraded=true`。
+- **调用者闸门**：Gio 壳在 `handle` 之前先跑 `contract.authorize_caller`
+  （uid 对齐 + `/proc/<pid>/cgroup` marker 检查，读不到 cgroup 即拒），
+  拒绝时任何 core RPC 都不会发生（0 次调用可取证）。
+
+### 11.2 残余风险（live 切片未覆盖的部分）
+
+1. **真实 daemon 端到端未验证**：全部 live 测试用 fake rpc（不起真实
+   daemon / socket / D-Bus 总线）；真实 `RpcClient` + 真实 `ApprovalStore` +
+   真实 `EventBus` 的端到端路径仍需真机冒烟（`desktop/bridge/smoke_dbus.py`
+   只覆盖第一片骨架面）。
+2. **真实 codex agent 链路未验证**：`agents.spawn` → AgentManager → Tool Gateway →
+   codex 运行时的整链（含 env 三键注入 agent 进程）未在真实 agent 上跑过；
+   `codex_command` 参数仅预留，本片不构造、不执行任何命令。
+3. **会话总线激活未验证**：D-Bus 激活 / 会话总线在真实 GNOME 会话中的
+   自启、`_peer_caller` 的 uid/pid 解析、idle 超时退出行为未实测。
+4. **exit_code 口径**：Core `AgentInfo` 无真实退出码字段 ⇒ `completed` 记 0、
+   其余（含 `failed`）记 `null`，不编造；真实退出码需 Core 侧扩展（超出本片）。
+5. **同 UID 仍不是真人**（§6）：delegated cgroup marker 只能挡「已知被代理的
+   agent」，挡不住同 uid 的任意伪装进程；最终授权永远在 Core。
+6. **challenge 生命周期是进程级**：Bridge 在 open 之后、resolve 之前被杀，
+   进程内缓存的挑战丢失，调用方需重新 `OpenApproval` 取新挑战；
+   Core 侧挑战 TTL（默认 120s）到期同样需要重开。
+7. **信号窗口**：`poll_once` 去重是进程级的，Bridge 重启后会从
+   `events.history` 现有窗口（内存 100 条，§10）重新发出未去重信号；
+   重连方必须以 `GetStatus` / `GetRunSnapshot` 的权威态为准。
