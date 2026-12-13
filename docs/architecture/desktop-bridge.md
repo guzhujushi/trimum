@@ -358,3 +358,67 @@ G3 最小前台上下文节），与本模块无关。
 - 测试：`tests/test_desktop_search_provider.py`（纯 stdlib + pytest；注册
 测试只注入 stub 总线、从不连真 D-Bus，无 gi 的主机自动跳过 stub 分支并
 验证 fail-closed）。
+
+## G4 Tracker 只读检索（desktop/tracker_search.py，2026-12-13 追加）
+
+- 定位：G4 步骤①「Tracker 3.7.1 只读适配（SPARQL 模板）」。本机无 LocalSearch3，
+只走 Tracker3；纯 Python 契约层 + 注入 runner，**不新增任何 Bridge D-Bus
+方法与错误名**，§3 冻结契约（方法 / 信号 / 6 错误名 / 超时）不变，challenge
+只留在 Bridge 进程内，Shell 不做审批 / 提交 / 取消，通知只提示不批准。顶层
+禁止 `import gi`/`subprocess`/网络模块；桌面包无显示 / 无 Core 可直接
+`import`（纪律同 `desktop/search_provider.py`）。
+- 公开 API（exactly，`__all__` 钉死）：`TrackerHit`（`frozen`，`uri` /
+`title=""`）；`TrackerSearchResult`（`frozen`，`hits: tuple[TrackerHit,
+...]=()` / `status="unavailable"` / `coverage="tracker_index_only"`；
+`status` 只认 `ok/unavailable/timeout/invalid_query`、`coverage` 恒为
+`tracker_index_only`，非法构造抛 `ValueError`）；`build_sparql(query, roots,
+*, limit=20) -> str|None`；`TrackerSearcher(runner, roots, *, timeout=5.0)`。
+- SPARQL 口径：单条只读 SELECT（模板骨架无 INSERT/DELETE/UPDATE 等写动词，
+grep 可证），含 `LIMIT <n>`（limit 非正 / 非 int / bool 回退 20、上限 50）；
+query 与每个 root 的 `file://` URI 以双引号字符串字面量内嵌并转义反斜杠 /
+双引号 / 换行 / 回车 / 制表（query 无法闭合字面量注入）；本体用 Tracker3
+v3（前缀 `http://tracker.api.gnome.org/ontology/v3/nie#` / `.../nfo#`，类
+`nfo:FileDataObject`，属性 `nie:url` / `nfo:fileName` / `nie:title`；旧
+NEPOMUK semantika 前缀一律不保留），该模板已对本机真实 Tracker 3.7.1 索引
+只读验证（2026-12-13，探针在 /tmp、不写索引：无 Unknown property / class
+错误、真实命中返回；root 的 STRSTARTS / 等于过滤、多 root `||`、
+COALESCE 匹配、LIMIT 口径均按真实执行核实）；root 过滤用
+`STRSTARTS(STR(?url), "file://<root>/")` 或等于 `"file://<root>"`，多 root
+用 `||` 连接；文件名 / 标题匹配用
+`CONTAINS(LCASE(COALESCE(STR(?x), "")), LCASE("<query>"))`——OPTIONAL 的
+`?filename` / `?title` 未绑定时 COALESCE 到空串，FILTER 不误杀、不报错。
+query 非 str / 空白、roots 空 / 含非绝对路径 / 含 NUL → 返回 `None`。
+- `roots` 必须由调用方显式给出，**无默认宽根**（fail-closed）；无索引 / 无
+runner 时 hits 为空且 `status` 明说（`unavailable`），不捏造结果。
+- 结果二次过滤（不信任 runner 返回）：只收 `file://` 且 host 为空 /
+localhost、无 userinfo 的 URI，解码后路径含 NUL 丢弃；URL 解码后的路径先做
+字符串 normpath 规范化（折叠 `.` / `..` / 重复斜杠），规范化后落所有 root
+外即丢弃——覆盖 `..` 路径遍历及其 `%2e%2e` / `%2f` 等编码形式，不存在的路径
+也按规范化字符串判断、不因不存在而放行遍历；再判是否必须在某个 root 内
+（root 本身或 `root/` 前缀，防 `/root2` 被 `/root` 误判）；路径任一段为
+`.ssh`/`.gnupg`/`.aws`、basename 以 `.env` 开头、或为 `id_rsa`/`id_ed25519`
+丢弃；符号链接判断对**原始路径（normpath 之前）与规范化路径分别
+resolve**，任一解析结果落所有 root 外即丢弃（中间目录链接指到 root 外
+即逃逸，悬空链接同样按解析后位置判断；root 本身同口径 resolve，root 经
+符号链接时不误杀 root 内真实文件）——normpath 的词汇折叠会把
+`root/dirlink/../x` 变成 `root/x`、链接组件消失，只查规范化路径会漏掉
+「符号链接 + `..`」组合逃逸，故必须双查；原始路径的 within-roots /
+敏感段口径不因此放宽（纯遍历、敏感段仍按规范化路径丢弃）；去重保序（key
+为规范化路径）、按 limit 截断；title 非 str 归 `""`。
+- status 语义：`ok`（含「合法但过滤后 0 命中」）；`unavailable`（runner 为
+None 或抛非 TimeoutError 异常）；`timeout`（runner 抛 TimeoutError，调用或
+迭代中抛出均算）；`invalid_query`（`build_sparql` 返回 None，此时不调用
+runner）。`timeout` 非正 / 非数 / bool 回退 5.0、上限 30.0。
+- **coverage=tracker_index_only 的含义**：结果只覆盖 Tracker 已索引的文件；
+未索引 / 索引未覆盖可能 0 命中，不能据此推断「文件不存在」，上层必须按此
+语义提示，**不得声称搜了全部文件**。
+- 回退口径：**停用本适配即无文件检索**（不调 `TrackerSearcher` / 不注入
+runner），Core / CLI / Bridge 均不受影响；真实 tracker3 调用接线（runner
+实现）**未在本片验证**，本片只以注入 stub runner 验证 SPARQL 模板与过滤
+契约。
+- 测试：`tests/test_desktop_tracker_search.py`（纯 stdlib + pytest，无 gi、
+无 D-Bus / 网络、不连真 Tracker；67 passed）。含：v3 本体断言（v3 前缀 /
+`nfo:FileDataObject` / `nfo:fileName`、无 semantika 旧前缀）、`..` 遍历
+（含编码形式）丢弃、NUL 路径丢弃、中间目录符号链接逃逸丢弃、符号链接 +
+`..` 组合逃逸丢弃（原始/规范化路径双 resolve 回归，tmp 建真链接并实证
+realpath 落 root 外且可读）、符号链接 root 不误杀。
