@@ -321,3 +321,40 @@ project_root` 全 `UNKNOWN`、`source="locked"`、`consent="denied"`
 **默认不采集**，每次需显式确认才分享（留待后续片，本片不做）。
 - 测试：`tests/test_desktop_context.py`（纯 stdlib + pytest，无 `gi`、
 无 D-Bus / 显示，不 `importorskip`；42 passed）。
+
+## G3 SearchProvider2（desktop/search_provider.py，2026-12-13 追加）
+
+- 定位：G3 步骤③「GNOME Shell SearchProvider2 注册与检索」。用的是 GNOME
+Shell 标准 `org.gnome.Shell.SearchProvider2` 接口，**不是新增 Bridge 方法**；
+§3 冻结契约（方法 / 信号 / 6 错误名 / 超时）不变，challenge 只留在 Bridge
+进程内，Shell 侧不做审批 / 提交 / 取消，通知只提示不批准。
+- 公开 API（exactly）：`SearchEntry(entry_id, kind, title, subtitle)`
+（`frozen` dataclass，`kind` 只认 `skill/workflow/session/task/result`，
+非法 kind 构造时抛 `ValueError`）；`SearchIndex(entries=())` /
+`add(entry)` / `search(query, *, limit=10)`；`SearchProviderLogic`
+（`get_initial_result_set` / `get_subsearch_result_set` /
+`get_result_metas` / `activate_result`）；`register_search_provider(index,
+*, bus=None)`。
+- 检索口径：纯本地目录检索（title / subtitle / entry_id，大小写不敏感
+子串）；空 / 空白 query 恒返回 `[]`；`limit` 非正回退 10、上限 50；结果按
+kind 顺序 `skill < workflow < session < task < result` 再按 title（同题按
+entry_id）确定性排序。`terms` 非 `list[str]` 时按空处理不抛；metas 的
+缺失 id 跳过、不捏造（`description` 取 subtitle）；`activate_result` 只回
+entry_id 供上层打开，**不执行、不审批、不提交**。
+- 空闲 / 不触发口径：空闲搜索（`LaunchSearch`）是 no-op；模块无网络 / 模型
+/ 其他 provider 依赖（顶层禁止 `import gi`，仅 `register_search_provider`
+内 lazy import，gi 不可用时 `RuntimeError("gi unavailable")`）——空 / 空白
+query 与空闲调用不触发任何后台检索，grep 可证。
+- 注册：`desktop/data/io.github.guzhujushi.Trimum.search-provider.ini`
+（`DesktopId=io.github.guzhujushi.Trimum.desktop` /
+`BusName=io.github.guzhujushi.Trimum.SearchProvider` /
+`ObjectPath=/io/github/guzhujushi/Trimum/SearchProvider` / `Version=2`）；
+`register_search_provider` 先 `RequestName` 上述 BusName（已被其他实例持有
+则继续导出），再在会话总线导出接口 5 方法，返回注册句柄（`unregister()`
+摘除、幂等）。
+- 回退口径：**删除该 ini 即关闭 SearchProvider**（Shell 不再发现 provider），
+不影响 Core / Bridge / Shell 扩展；上下文采集的停用开关在 context 层（见上
+G3 最小前台上下文节），与本模块无关。
+- 测试：`tests/test_desktop_search_provider.py`（纯 stdlib + pytest；注册
+测试只注入 stub 总线、从不连真 D-Bus，无 gi 的主机自动跳过 stub 分支并
+验证 fail-closed）。
